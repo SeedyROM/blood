@@ -175,3 +175,104 @@ test "block-local temporary mut lenders do not accumulate origin rows in later b
     }
     assert saw_promoted
 }
+
+priv fn rr_two_phase_waiters(m: u64, n: u64) -> (u64, u64, u64, u64, u64, u32) fails { std.Malformed, NotFound, blood.Rejected, blood.Unsupported } {
+    let body = "let h = H { s: r }\nlet w = r\nlet total = 0u64\n"
+    for _ in 0..m { body = "${body}if c { w = pick(mut h) }\n" }
+    for _ in 0..n { body = "${body}if c { total = total + read(pick(mut H { s: r })) }\n" }
+    let src = "${STRICT_STD}${P0_STD}namespace p;\n${RR_H}fn read(s: [u64]) -> u64 { s[0] }\nfn f(c: bool, r: [u64]) -> u64 {\n${body}total + read(w)\n}"
+    let pb = compile_probe_closed(src, ".f")?
+    let cb = check_body_full(move pb.cfg, pb.env, pb.callees, Option<u32>.None)?
+    let w = cb.flow.slabs.loan_words_stride.to_u64()
+    let tl = flow_temp_lender_cross_new(cb.cfg, cb.domains, cb.flow.loans, w)
+    let leaked: u64 = 0
+    let max_work: u64 = 0
+    let max_slot_loans: u64 = 0
+    for bi in 0..cb.cfg.blocks.rows.len() {
+        for row in cb.flow.slabs.block_origins[bi] {
+            if !cb.domains.view_slot_cross_block[blood.Ordinal.index(row.slot)] { leaked += 1 }
+            let cnt: u64 = if w == 1 {
+                row.inline_bits.popcount()
+            } else {
+                let s: u64 = 0
+                let off = row.word_off.to_u64()
+                for k in 0..w { s += cb.flow.slabs.origin_word_pool[off + k].popcount() }
+                s
+            }
+            if cnt > max_slot_loans { max_slot_loans = cnt }
+        }
+        if cb.mode.rpo.succs[bi].len() == 0 { continue }
+        let bid: blood.cfg.BlockId = blood.Ordinal.of(bi)
+        let cur = flow_cursor(cb.cfg, cb.domains, cb.flow.slabs, bid)
+        for op in cb.cfg.blocks.rows[bi].ops {
+            flow_step(cb.cfg, cb.domains, cb.mode, cb.oracle, cb.flow.loans, mut cur, op)
+        }
+        let _ = flow_tl_mark_outgoing(mut tl, cb.domains, cb.flow.loans, cur.origins, w)
+        if tl.work.len() > max_work { max_work = tl.work.len() }
+        flow_tl_finish(mut tl, cur.origins, bid, w)
+    }
+    let waiter_total: u64 = 0
+    for ws in tl.waiters { waiter_total += ws.len() }
+    (tl.waiting.len(), waiter_total, max_work, leaked, max_slot_loans, cb.flow.slabs.loan_words_stride)
+}
+
+test "temporary mut lender waiters stay linear in unpromoted candidates and wake on late parents" {
+    // Joining M non-entry loans into `w` before N block-local temporary borrows keeps waiter
+    // storage at N (never M * N) and visits zero unrelated loans from `w`.
+    let (w1, t1, wk1, lk1, ml1, _) = rr_two_phase_waiters(1, 8)?
+    let (w40, t40, wk40, lk40, ml40, _) = rr_two_phase_waiters(40, 8)?
+    let (w40b, t40b, wk40b, lk40b, ml40b, st40b) = rr_two_phase_waiters(40, 40)?
+    assert w1 == 8 && t1 == 8 && wk1 == 0 && lk1 == 0 && ml1 >= 2
+    assert w40 == 8 && t40 == 8 && wk40 == 0 && lk40 == 0 && ml40 >= 41
+    assert w40b == 40 && t40b == 40 && wk40b == 0 && lk40b == 0 && ml40b >= 41 && st40b >= 2u32
+
+    // Late parent growth: an unseen loan gaining a candidate parent does not wake the waiter; a
+    // loan already in `waiter_loans` gaining it transitively (`seen -> mid -> cand`) does.
+    let src = "${STRICT_STD}${P0_STD}namespace p;\n${RR_H}fn read(s: [u64]) -> u64 { s[0] }\nfn f(c: bool, r: [u64]) -> u64 { let h1 = H { s: r }; let h2 = H { s: r }; let w = pick(mut h1); let u = pick(mut h2); let total = 0u64; if c { total = read(pick(mut H { s: r })) }; let _ = read(u); total + read(w) }"
+    let pb = compile_probe_closed(src, ".f")?
+    let cb = check_body_full(move pb.cfg, pb.env, pb.callees, Option<u32>.None)?
+    let w = cb.flow.slabs.loan_words_stride.to_u64()
+    let loans = cb.flow.loans.clone()
+    let tl = flow_temp_lender_cross_new(cb.cfg, cb.domains, loans, w)
+    let cands = own_bits(tl.cand_loans, loans.metas.len())
+    assert cands.len() == 1
+    let cand_li = cands[0]
+    let other: Vec<u64> = []
+    for li in 0..loans.metas.len() {
+        if li != cand_li && !(loans.metas[li].starts is blood.cfg.Point.BlockEntry) { other.push(li) }
+    }
+    assert other.len() >= 2
+    let seen_li = other[0]
+    let mid_li = other[1]
+    // Seed waiter block 0 with only `seen_li` observed in its outgoing slots.
+    let b0: blood.cfg.BlockId = blood.Ordinal.of(0)
+    let b1: blood.cfg.BlockId = blood.Ordinal.of(1)
+    let _ = tl.waiting.insert(0u64)
+    tl.waiters[0].push(b0)
+    own_set(mut tl.waiter_loans, 0, seen_li)
+    let nb = cb.cfg.blocks.rows.len()
+    let queue: Vec<blood.cfg.BlockId> = []
+    let queued = Vec.filled(nb, false)
+    // 1. Unseen `mid_li` gains `cand_li`: no wakeup yet.
+    let cand_bits = flow_single(blood.Ordinal.of(cand_li), w)
+    assert flow_tl_apply_parent(mut tl, mut loans, blood.Ordinal.of(mid_li), cand_bits, 0, w)
+    let ch1: Vec<blood.cfg.LoanId> = [blood.Ordinal.of(mid_li)]
+    flow_tl_sync_parents(mut tl, loans, ch1, w)
+    assert own_bit(tl.reaches_cand, 0, mid_li)
+    flow_tl_wake(mut tl, cb.domains, loans, ch1, b1, w, mut queue, mut queued)
+    assert queue.len() == 0 && tl.waiting.len() == 1
+    // 2. Observed `seen_li` gains `mid_li` (already reaching `cand_li`): wakes `b0` and drains.
+    let mid_bits = flow_single(blood.Ordinal.of(mid_li), w)
+    assert flow_tl_apply_parent(mut tl, mut loans, blood.Ordinal.of(seen_li), mid_bits, 0, w)
+    let ch2: Vec<blood.cfg.LoanId> = [blood.Ordinal.of(seen_li)]
+    let closed = flow_close_parents_from(mut loans, ch2)
+    for l in closed { ch2.push(l) }
+    flow_tl_sync_parents(mut tl, loans, ch2, w)
+    assert own_bit(tl.reaches_cand, 0, seen_li)
+    flow_tl_wake(mut tl, cb.domains, loans, ch2, b1, w, mut queue, mut queued)
+    assert queue.len() == 1 && queue[0] == b0 && tl.waiting.len() == 0 && tl.waiters[0].len() == 0
+
+    // Loop-carried `split_at_mut` where the temporary lender only reaches `a` on a later iteration.
+    let lp = "${RR_H}fn bad(c: bool, r: [u64], mut o: [u64], mut o2: [u64]) { let s = o; let i = 0u64; while i < 2u64 { let (a, _) = s.split_at_mut(1u64); s = o2; if c { a[0] = 1u64 }; s = pick(mut H { s: r }); i = i + 1u64 } }"
+    assert rr_split(lp, ".bad")? == "cannot_mutate_immutable_borrow"
+}

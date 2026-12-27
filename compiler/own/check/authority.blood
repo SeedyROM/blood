@@ -871,7 +871,12 @@ priv fn check_splits_grounded(g: blood.cfg.Cfg, d: BodyDomains, loans: LoanTable
             grounded[i] = true
             continue
         }
-        let has_parent = uses_parents || (check_has_active_parent(g, d, loans, meta) ?? false)
+        let has_parent = if uses_parents {
+            true
+        } else {
+            let .Some(active) = check_has_active_parent(g, d, loans, meta) else { return false }
+            active
+        }
         splits.push(i)
         by_parents.push(has_parent)
     }

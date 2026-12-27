@@ -9,8 +9,27 @@ priv fn rr(src: str, want: str) -> str fails { std.Malformed, NotFound, blood.Re
 }
 
 priv fn rr_split(src: str, want: str) -> str fails { std.Malformed, NotFound, blood.Rejected, blood.Unsupported } {
-    let split = "namespace std;\nfn std.slice.split_at_mut<T: ?Discard>(mut xs: [T], mid: u64) -> ([T], [T]) = @intrinsic(\"slice_split_at_mut\");\nnamespace p;\n"
-    compile_probe_closed("${STRICT_STD}${P0_STD}${split}${src}", want)?.verdict
+    compile_probe_closed("${STRICT_STD}${P0_STD}${SPLIT_STD}${src}", want)?.verdict
+}
+
+priv fn rr_diamond_max_rows(n: u64) -> (u64, u64, u32) fails { std.Malformed, NotFound, blood.Rejected, blood.Unsupported } {
+    let body = "let total = 0u64\n"
+    for _ in 0..n {
+        body = "${body}if c { total = total + read(pick(mut H { s: r })) }\n"
+    }
+    let src = "${STRICT_STD}${P0_STD}namespace p;\n${RR_H}fn read(s: [u64]) -> u64 { s[0] }\nfn f(c: bool, r: [u64]) -> u64 {\n${body}total\n}"
+    let pb = compile_probe_closed(src, ".f")?
+    let cb = check_body_full(move pb.cfg, pb.env, pb.callees, Option<u32>.None)?
+    let max_rows: u64 = 0
+    let leaked_temp_rows: u64 = 0
+    for rows in cb.flow.slabs.block_origins {
+        if rows.len() > max_rows { max_rows = rows.len() }
+        for row in rows {
+            let vi = blood.Ordinal.index(row.slot)
+            if !cb.domains.view_slot_cross_block[vi] { leaked_temp_rows += 1 }
+        }
+    }
+    (max_rows, leaked_temp_rows, cb.flow.slabs.loan_words_stride)
 }
 
 test "rebinding a handle while a mut reborrow is live is refused" {
@@ -114,4 +133,45 @@ test "split_at_mut keeps rebind and still tracks writes and upstream mut reborro
 
     let upstream = "${RR_H}fn bad(mut h: H, mut o: [u64]) { let h2 = h; let w = pick(mut h2); let (a, _) = w.split_at_mut(1u64); h2.s = o; a[0] = 1u64 }"
     assert rr_split(upstream, ".bad")? == "live_view"
+
+    let handed = "${RR_H}fn fwd(move x: [u64]) -> [u64] { x }\nfn bad(c: bool, r: [u64]) { let w = fwd(move pick(mut mk(r))); if c { let _ = 1u64 }; w[0] = 1u64 }"
+    assert rr(handed, ".bad")? == "cannot_mutate_immutable_borrow"
+
+    // Rebinding `w` after `split_at_mut` leaves the temporary lender reachable only via `a`'s
+    // `SplitHalf` parent edge across the branch.
+    let sp_tmp_ro = "${RR_H}fn bad(c: bool, r: [u64], mut o: [u64]) { let w = pick(mut H { s: r }); let (a, _) = w.split_at_mut(1u64); w = o; if c { let _ = 1u64 }; a[0] = 1u64 }"
+    assert rr_split(sp_tmp_ro, ".bad")? == "cannot_mutate_immutable_borrow"
+
+    let sp_tmp = "${RR_H}fn write_sp(c: bool, mut h: H, mut o: [u64]) { let w = pick(mut H { s: h.s }); let (a, _) = w.split_at_mut(1u64); w = o; if c { let _ = 1u64 }; a[0] = 1u64 }\nfn caller(r: [u64], mut o: [u64]) { let h = H { s: r }; write_sp(true, mut h, mut o) }"
+    assert rr_split(sp_tmp, ".caller")? == "cannot_mutate_immutable_borrow"
+
+    // Transitive temporary-lender chain across a block boundary.
+    let chain = "${RR_H}fn bad(c: bool, r: [u64]) { let w = pick(mut H { s: pick(mut H { s: r }) }); if c { let _ = 1u64 }; w[0] = 1u64 }"
+    assert rr(chain, ".bad")? == "cannot_mutate_immutable_borrow"
+}
+
+test "block-local temporary mut lenders do not accumulate origin rows in later blocks" {
+    let (max1, leak1, _) = rr_diamond_max_rows(1)?
+    let (max8, leak8, _) = rr_diamond_max_rows(8)?
+    let (max70, leak70, stride70) = rr_diamond_max_rows(70)?
+    assert leak1 == 0 && leak8 == 0 && leak70 == 0
+    assert max8 == max1 && max70 == max1
+    assert stride70 >= 2u32
+
+    // Once the escaping handle is overwritten, its temporary lender row is dropped on exit.
+    let drop_src = "${STRICT_STD}${P0_STD}namespace p;\n${RR_H}fn f(c: bool, r: [u64], mut o: [u64]) -> u64 { let w = pick(mut H { s: r }); if c { let _ = 1u64 }; w = o; if c { let _ = 2u64 }; w[0] }"
+    let pb = compile_probe_closed(drop_src, ".f")?
+    let cb = check_body_full(move pb.cfg, pb.env, pb.callees, Option<u32>.None)?
+    let saw_promoted = false
+    for bi in 0..cb.cfg.blocks.rows.len() {
+        let is_ret = cb.cfg.blocks.rows[bi].term is blood.cfg.Term.Return
+        for row in cb.flow.slabs.block_origins[bi] {
+            let vi = blood.Ordinal.index(row.slot)
+            if !cb.domains.view_slot_cross_block[vi] {
+                saw_promoted = true
+                assert !is_ret
+            }
+        }
+    }
+    assert saw_promoted
 }

@@ -64,7 +64,7 @@ test "multi-Element extra paths fold onto single-Element type slots for writes a
     assert errs == ""
 }
 
-test "multi-Element extra paths under MAX_VIEW_PATHS and recursive cuts stay folded" {
+test "multi-Element extra paths under MAX_VIEW_PATHS and recursive cuts stay guarded" {
     let pad_fields = sv_fields(255u64, "[u8]")
     let big_def = "struct Big { head: [u8], ${pad_fields}tail: [u8] }\n"
     let cases: Vec<(str, str, str)> = [
@@ -75,7 +75,8 @@ test "multi-Element extra paths under MAX_VIEW_PATHS and recursive cuts stay fol
         ("big_tail", "${big_def}fn get_t(mut c: [[Big; 1]; 1]) -> [u8] { c[0][0].tail }\nfn f(mut c: [[Big; 1]; 1], ro: [u8]) { set_s(mut c[0][0].tail, ro); let r = get_t(mut c); r[0] = 1u8 }\n", "cannot_mutate_immutable_borrow"),
         ("big_ok", "${big_def}fn f(mut c: [[Big; 1]; 1], ro: [u8], flag: bool) -> u8 { if flag { set_s(mut c[0][0].tail, ro); return 0u8 }; c[0][0].head[0] }\n", "accepted"),
         ("big_ok_wr", "${big_def}fn f(mut c: [[Big; 1]; 1], ro: [u8], flag: bool) { if flag { set_s(mut c[0][0].tail, ro); return }; c[0][0].head[0] = 1u8 }\n", "accepted"),
-        // Recursive `[[Node; 1]; 1]`: `c[][].kids.items[].s` folds onto the collapsed cut slot.
+        // Recursive `[[Node; 1]; 1]` (root-only `unslotted_cut_roots` cut): `c[][].kids.items[].s`
+        // stays covered by `c` and refuses mutating the stored read-only slice.
         ("rec", "struct Node { s: [u8], kids: std.Vec<Node> }\nfn get_k(mut c: [[Node; 1]; 1]) -> [u8] { c[0][0].kids.items[0].s }\nfn f(mut rw: [u8], mut rw2: [u8], ro: [u8]) { let ks = std.Vec.new<Node>(); std.Vec.push<Node>(mut ks, Node { s: rw, kids: std.Vec.new<Node>() }); let c: [[Node; 1]; 1] = [[Node { s: rw2, kids: move ks }]]; set_s(mut c[0][0].kids.items[0].s, ro); let r = get_k(mut c); r[0] = 1u8 }\n", "cannot_mutate_immutable_borrow"),
     ]
     let errs = ""
@@ -134,4 +135,63 @@ test "register_view_slots and seed_oracle agree and inherit_cut_slot checks coll
     flow_path_add_tree(ds, mut sc, c_ee, [1u64])
     assert own_bit(flow_path_words(ds, sc, c_eef1, false), 0, 0)
     assert own_bit(flow_path_words(ds, sc, c_es, false), 0, 0)
+}
+
+test "sg_fold_index skips single-Element changes, stays linear on wide paths, and StoreBehind widens" {
+    let n: u64 = 300u64
+    let hits: Vec<u32> = []
+    // 300 single-Element changes build zero trie nodes and yield zero candidate checks.
+    let one: Vec<blood.ParamPath> = [blood.ParamPath { input: 0, steps: [.Element, .Field(i.to_u32())] } for i in 0..n]
+    let ix_one = sg_fold_index_build(one)
+    assert ix_one.exact.len() == 0
+    let total_one: u64 = 0
+    for i in 0..n {
+        sg_fold_index_matches(ix_one, [.Element, .Field(i.to_u32())], mut hits)
+        total_one += hits.len()
+    }
+    assert total_one == 0
+
+    // 300 disjoint multi-Element changes `a[].fi[]` match strictly 1 candidate per `a[].fi` escape.
+    let two: Vec<blood.ParamPath> = [blood.ParamPath { input: 0, steps: [.Element, .Field(i.to_u32()), .Element] } for i in 0..n]
+    let ix_two = sg_fold_index_build(two)
+    let total_two: u64 = 0
+    for i in 0..n {
+        let slot: Vec<blood.PathStep> = [.Element, .Field(i.to_u32())]
+        sg_fold_index_matches(ix_two, slot, mut hits)
+        assert hits.len() == 1 && hits[0] == i.to_u32()
+        assert sg_folded_store(slot, two[i].steps) is .Some
+        total_two += hits.len()
+    }
+    assert total_two == n
+
+    // Strict-prefix (`a[][]`) and deeper (`a[].f0[].f7`) changes both match `a[].f0`.
+    let mix: Vec<blood.ParamPath> = [
+        blood.ParamPath { input: 0, steps: [.Element, .Element] },
+        blood.ParamPath { input: 0, steps: [.Element, .Field(0), .Element, .Field(7)] },
+        blood.ParamPath { input: 0, steps: [.Element, .Field(1), .Element] },
+    ]
+    let ix_mix = sg_fold_index_build(mix)
+    sg_fold_index_matches(ix_mix, [.Element, .Field(0)], mut hits)
+    assert hits.len() == 2 && hits.contains(0u32) && hits.contains(1u32)
+
+    // `StoreBehind` on a pure-storage root row promotes `StorageTop` to `HandleTop` with `Deref`.
+    let g = sw_min_cfg([.Unit, .Int { signed: false, bits: 64 }], [1, 1], 0)
+    let env = blood.Sigs { slot: [], defs: [], sigs: [], edges: [] }
+    let memo = type_memo_new()
+    for is_behind in [false, true] {
+        let src = empty_sig(2)
+        let tr: blood.EscapeTransfer = if is_behind { .StoreBehind } else { .Borrow }
+        src.escapes = [blood.EscapeRow { into_param: 0, into_steps: [], kind: .View, sources: [.Storage { input: 1, steps: [] }], transfer: tr }]
+        let ws = sg_widen_state(g)
+        ws.esc_top = [SgEscTop.StorageTop]
+        let joined = empty_sig(2)
+        sg_join_widen_into(g, env, mut memo, mut joined, src, mut ws)
+        if is_behind {
+            assert ws.esc_top[0] is SgEscTop.HandleTop
+            assert joined.escapes.len() == 1 && joined.escapes[0].into_steps == [.Deref]
+        } else {
+            assert ws.esc_top[0] is SgEscTop.StorageTop
+            assert joined.escapes.len() == 1 && joined.escapes[0].into_steps.len() == 0
+        }
+    }
 }

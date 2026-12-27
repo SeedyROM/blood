@@ -413,6 +413,8 @@ priv fn has_type_slot_under(
 /// `collect_view_paths_walk_with` and must stay in `tree` without allocating a duplicate
 /// `ViewSlotId`: either collapsing repeated `Element` steps hits an exact path with a type slot at
 /// or under it, or the collapsed path sits under a `catch_all_roots` or `cut_slots` type slot.
+/// `unslotted_cut_roots` is intentionally excluded because `flow_fold_slot` does not fold onto it;
+/// such paths keep their slot and inherit `cut_slots` via `inherit_cut_slot`.
 priv fn extra_slot_folded(
     tree: OwnPathTree, path_view_slot: Vec<Option<ViewSlotId>>, type_slot_count: u64,
     catch_all_roots: Vec<OwnPathId>, cut_slots: Vec<OwnPathId>, path: OwnPathId,
@@ -435,6 +437,21 @@ priv fn extra_slot_folded(
     if cut_slots.len() == 0 { return false }
     let empty: Vec<OwnPathId> = []
     nearest_slot_is_cut(tree, path_view_slot, type_slot_count, catch_all_roots, empty, cut_slots, .Some(col))
+}
+
+/// Memoized `extra_slot_folded` check for repeated entries in `extra_view_paths` / `seed_oracle`.
+priv fn skip_folded_extra(
+    tree: OwnPathTree, path_view_slot: Vec<Option<ViewSlotId>>, type_slot_count: u64,
+    catch_all_roots: Vec<OwnPathId>, cut_slots: Vec<OwnPathId>,
+    mut folded: Set<u32>, path: OwnPathId,
+) -> bool {
+    let key = blood.Ordinal.index(path).to_u32()
+    if folded.contains(key) { return true }
+    if !extra_slot_folded(tree, path_view_slot, type_slot_count, catch_all_roots, cut_slots, path) {
+        return false
+    }
+    let _ = folded.insert(key)
+    true
 }
 
 /// Marks a newly registered extra view slot `path` in `cut_slots` when its nearest enclosing
@@ -600,11 +617,8 @@ priv fn register_view_slots(ctx: DomainCtx, flags: EnvOriginFlags, locals: Local
     let folded_extra: Set<u32> = Set.new()
     for op in extra_view_paths {
         let oi = blood.Ordinal.index(op)
-        if slots.path_view_slot[oi] is Option.None && !folded_extra.contains(oi.to_u32()) {
-            if extra_slot_folded(tree, slots.path_view_slot, slots.type_slot_count, slots.catch_all_roots, slots.cut_slots, op) {
-                let _ = folded_extra.insert(oi.to_u32())
-                continue
-            }
+        if slots.path_view_slot[oi] is Option.None
+            && !skip_folded_extra(tree, slots.path_view_slot, slots.type_slot_count, slots.catch_all_roots, slots.cut_slots, mut folded_extra, op) {
             inherit_cut_slot(tree, slots.path_view_slot, slots.catch_all_roots, slots.unslotted_cut_roots, mut slots.cut_slots, op)
             let is_cross = match tree.paths[oi].root {
                 blood.cfg.Root.Temp { temp } => {

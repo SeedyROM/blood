@@ -626,7 +626,7 @@ priv enum TlMask { Reaches, Cand }
 
 /// Non-cross-block `Root.Temp` view slots borrowed by non-`handed_out` `Mut` loans, forwarded
 /// across block edges only while an outgoing cross-block slot still reaches a loan borrowing that
-/// temporary (directly, through closed `parent_words`, or through promoted temporary chains).
+/// temporary (directly, through parent edges, or through promoted temporary chains).
 /// Late parent-edge waiters are keyed by unpromoted candidate temporary (never `(loan, block)`),
 /// gated by a single `w`-word `waiter_loans` summary, so unrelated outgoing loans never inflate
 /// watcher storage or `parent_users`.
@@ -647,6 +647,8 @@ priv struct TempLenderCross {
     priv work: Vec<u32> = []
     priv touched_cands: Vec<u32> = []
     priv promoted_slots: Vec<u32> = []
+    /// Direct-parent entries and `parent_words` words inspected during the current block's walk.
+    priv parent_steps: u64 = 0
     priv waiters: Vec<Vec<blood.cfg.BlockId>> = []
     priv waiting: Set<u64>
 }
@@ -802,6 +804,8 @@ priv fn flow_tl_mark_outgoing(
     if tl.touched_cands.len() == 0 { return false }
     let n_loans = loans.metas.len()
     let n_temps = tl.temp_cand.len()
+    let has_pw = check_parent_words_valid(n_loans, w, loans.parent_words.len())
+    let remaining = tl.touched_cands.len()
     for slot in sc.touched {
         let vi = blood.Ordinal.index(slot)
         if !d.view_slot_cross_block[vi] { continue }
@@ -809,7 +813,7 @@ priv fn flow_tl_mark_outgoing(
         if raw != std.u32.MAX { flow_tl_push_masked(mut tl, sc.words, raw.to_u64(), .Reaches, w, n_loans) }
     }
     let qi: u64 = 0
-    while qi < tl.work.len() {
+    while qi < tl.work.len() && remaining > 0 {
         let li = tl.work[qi].to_u64()
         qi += 1
         if own_bit(tl.cand_loans, 0, li) {
@@ -821,16 +825,35 @@ priv fn flow_tl_mark_outgoing(
                 let ci = ci_u.to_u64()
                 if !(tl.cand_state[ci] is .Present) { continue }
                 tl.cand_state[ci] = .Promoted
+                remaining -= 1
                 for si in tl.cand_off[ci].to_u64()..tl.cand_off[ci + 1].to_u64() {
                     let vi = tl.cand_slots[si].to_u64()
                     tl.cross[vi] = true
                     tl.promoted_slots.push(vi.to_u32())
-                    let raw = sc.slot_off[vi]
-                    if raw != std.u32.MAX { flow_tl_push_masked(mut tl, sc.words, raw.to_u64(), .Reaches, w, n_loans) }
+                    if remaining > 0 {
+                        let raw = sc.slot_off[vi]
+                        if raw != std.u32.MAX { flow_tl_push_masked(mut tl, sc.words, raw.to_u64(), .Reaches, w, n_loans) }
+                    }
+                }
+                if remaining == 0 { break }
+            }
+            if remaining == 0 { break }
+        }
+        // Take `O(min(deg, w))` per popped loan: walk sparse `meta.parents` filtered by
+        // `reaches_cand` (avoiding full `w`-word scans on joined `split_at_mut` halves), and fall
+        // back to the closed `parent_words` row only when a loan has more than `w` direct parents.
+        let parents = loans.metas[li].parents
+        if !has_pw || parents.len() <= w {
+            tl.parent_steps += parents.len()
+            for p in parents {
+                let pi = blood.Ordinal.index(p)
+                if pi < n_loans && own_bit(tl.reaches_cand, 0, pi) && !own_bit(tl.seen, 0, pi) {
+                    own_set(mut tl.seen, 0, pi)
+                    tl.work.push(pi.to_u32())
                 }
             }
-        }
-        if check_parent_words_valid(n_loans, w, loans.parent_words.len()) {
+        } else {
+            tl.parent_steps += w
             flow_tl_push_masked(mut tl, loans.parent_words, li * w, .Cand, w, n_loans)
         }
     }
@@ -910,6 +933,7 @@ priv fn flow_tl_finish(mut tl: TempLenderCross, sc: OriginScratch, bid: blood.cf
     tl.work.truncate(0)
     for vi in tl.promoted_slots { tl.cross[vi.to_u64()] = false }
     tl.promoted_slots.truncate(0)
+    tl.parent_steps = 0
 }
 
 /// FIFO fixpoint folding precompiled leaf gen/kill alongside origins and vacancies so leaf-only

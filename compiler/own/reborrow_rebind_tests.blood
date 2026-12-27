@@ -276,3 +276,46 @@ test "temporary mut lender waiters stay linear in unpromoted candidates and wake
     let lp = "${RR_H}fn bad(c: bool, r: [u64], mut o: [u64], mut o2: [u64]) { let s = o; let i = 0u64; while i < 2u64 { let (a, _) = s.split_at_mut(1u64); s = o2; if c { a[0] = 1u64 }; s = pick(mut H { s: r }); i = i + 1u64 } }"
     assert rr_split(lp, ".bad")? == "cannot_mutate_immutable_borrow"
 }
+
+priv fn rr_split_phase_steps(m: u64, n: u64) -> (u64, u64, u64, u32) fails { std.Malformed, NotFound, blood.Rejected, blood.Unsupported } {
+    let body = "let s = pick(mut H { s: r })\nlet pair = s.split_at_mut(1u64)\nlet total = 0u64\n"
+    for _ in 0..m { body = "${body}if c { pair = s.split_at_mut(1u64) }\n" }
+    for _ in 0..n { body = "${body}if c { total = total + read(pick(mut H { s: q })) }\n" }
+    let src = "${STRICT_STD}${P0_STD}${SPLIT_STD}${RR_H}fn read(s: [u64]) -> u64 { s[0] }\nfn f(c: bool, mut r: [u64], q: [u64]) -> u64 {\n${body}let (a, _) = pair\ntotal + read(a)\n}"
+    let pb = compile_probe_closed(src, ".f")?
+    let cb = check_body_full(move pb.cfg, pb.env, pb.callees, Option<u32>.None)?
+    let w = cb.flow.slabs.loan_words_stride.to_u64()
+    let tl = flow_temp_lender_cross_new(cb.cfg, cb.domains, cb.flow.loans, w)
+    let max_steps: u64 = 0
+    let max_work: u64 = 0
+    let max_temp_rows: u64 = 0
+    for bi in 0..cb.cfg.blocks.rows.len() {
+        let tr: u64 = 0
+        for row in cb.flow.slabs.block_origins[bi] {
+            if !cb.domains.view_slot_cross_block[blood.Ordinal.index(row.slot)] { tr += 1 }
+        }
+        if tr > max_temp_rows { max_temp_rows = tr }
+        if cb.mode.rpo.succs[bi].len() == 0 { continue }
+        let bid: blood.cfg.BlockId = blood.Ordinal.of(bi)
+        let cur = flow_cursor(cb.cfg, cb.domains, cb.flow.slabs, bid)
+        for op in cb.cfg.blocks.rows[bi].ops {
+            flow_step(cb.cfg, cb.domains, cb.mode, cb.oracle, cb.flow.loans, mut cur, op)
+        }
+        let _ = flow_tl_mark_outgoing(mut tl, cb.domains, cb.flow.loans, cur.origins, w)
+        if tl.parent_steps > max_steps { max_steps = tl.parent_steps }
+        if tl.work.len() > max_work { max_work = tl.work.len() }
+        flow_tl_finish(mut tl, cur.origins, bid, w)
+    }
+    (max_steps, max_work, max_temp_rows, cb.flow.slabs.loan_words_stride)
+}
+
+test "joined split_at_mut halves scan sparse direct parents instead of full parent_words rows" {
+    // Growing N raises loan word stride `w`, yet per-block parent work for M joined split halves
+    // sharing one temporary stays constant in `w` (and only `s`'s temporary row crosses blocks).
+    let (ps1, wk1, tr1, st1) = rr_split_phase_steps(20, 8)?
+    let (ps2, wk2, tr2, st2) = rr_split_phase_steps(20, 140)?
+    assert st2 > st1 && st2 >= 3u32
+    assert wk1 >= 21 && wk2 == wk1
+    assert ps1 >= 21 && ps1 == ps2 && ps2 <= wk2 * 2 && ps2 < wk2 * st2.to_u64()
+    assert tr1 == 1 && tr2 == 1
+}

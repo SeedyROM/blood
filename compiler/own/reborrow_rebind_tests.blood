@@ -1,0 +1,117 @@
+/// Keeps backing provenance intact for live `Mut` reborrows across handle rebinds and across block
+/// boundaries when the lender is a temporary.
+namespace blood.own;
+
+priv const RR_H: str = "@derive(Copy) struct H { s: [u64] }\nfn mk(r: [u64]) -> H { H { s: r } }\nfn pick(mut h: H) -> [u64] { h.s }\n"
+
+priv fn rr(src: str, want: str) -> str fails { std.Malformed, NotFound, blood.Rejected, blood.Unsupported } {
+    compile_probe_closed("${STRICT_STD}${P0_STD}namespace p;\n${src}", want)?.verdict
+}
+
+priv fn rr_split(src: str, want: str) -> str fails { std.Malformed, NotFound, blood.Rejected, blood.Unsupported } {
+    let split = "namespace std;\nfn std.slice.split_at_mut<T: ?Discard>(mut xs: [T], mid: u64) -> ([T], [T]) = @intrinsic(\"slice_split_at_mut\");\nnamespace p;\n"
+    compile_probe_closed("${STRICT_STD}${P0_STD}${split}${src}", want)?.verdict
+}
+
+test "rebinding a handle while a mut reborrow is live is refused" {
+    let ro = "${RR_H}fn bad(r: [u64], mut o: [u64]) { let h = H { s: r }; let w = pick(mut h); h.s = o; w[0] = 1u64 }"
+    assert rr(ro, ".bad")? == "live_view"
+
+    let mp = "${RR_H}fn bad(mut h: H, mut o: [u64]) { let h2 = h; let w = pick(mut h2); h2.s = o; w[0] = 1u64 }"
+    assert rr(mp, ".bad")? == "live_view"
+
+    let mv = "${RR_H}fn bad(move r: [u64], mut o: [u64]) { let h = H { s: r }; let w = pick(mut h); h.s = o; w[0] = 1u64 }"
+    assert rr(mv, ".bad")? == "live_view"
+
+    let self_rb = "${RR_H}fn bad(r: [u64]) { let h = H { s: r }; h.s = pick(mut h); h.s[0] = 1u64 }"
+    assert rr(self_rb, ".bad")? == "live_view"
+
+    let self_mp = "${RR_H}fn bad(mut h: H) { let h2 = h; h2.s = pick(mut h2); h2.s[0] = 1u64 }"
+    assert rr(self_mp, ".bad")? == "live_view"
+
+    let nest = "@derive(Copy) struct I { t: [u64] }\n@derive(Copy) struct H { s: [I] }\nfn pick(mut h: H) -> [u64] { h.s[0].t }\nfn bad(r: [I], mut o: [I]) { let h = H { s: r }; let w = pick(mut h); h.s = o; w[0] = 1u64 }"
+    assert rr(nest, ".bad")? == "live_view"
+
+    let sd = "@derive(Copy) struct H { s: [[u64]] }\nfn pick(mut h: H) -> [[u64]] { h.s }\nfn bad(r: [[u64]], mut o: [[u64]], x: [u64]) { let h = H { s: r }; let w = pick(mut h); h.s = o; w[0] = x }"
+    assert rr(sd, ".bad")? == "live_view"
+
+    let hop = "${RR_H}fn bad(r: [u64], mut o1: [u64], mut o2: [u64]) { let h1 = H { s: r }; let w1 = pick(mut h1); let h2 = H { s: w1 }; let w2 = pick(mut h2); h1.s = o1; h2.s = o2; w2[0] = 1u64 }"
+    assert rr(hop, ".bad")? == "live_view"
+
+    let after_use = "${RR_H}fn ok(mut a: [u64], mut o: [u64]) { let h = H { s: a }; let w = pick(mut h); w[0] = 1u64; h.s = o; h.s[0] = 2u64 }"
+    assert rr(after_use, ".ok")? == "accepted"
+
+    let copy_rebind = "@derive(Copy) struct P { x: [u64], y: [u64] }\nfn ok(mut p: P) { let t = p.y; p.y = p.x; t[0] = 2u64 }"
+    assert rr(copy_rebind, ".ok")? == "accepted"
+
+    let view_rebind = "fn ok(a: [u64], b: [u64]) -> u64 { let s = a; let t = s[0..1]; s = b; t[0] + s[0] }"
+    assert rr(view_rebind, ".ok")? == "accepted"
+
+    let sib = "@derive(Copy) struct S { buf: [u64], ro: [u64] }\nfn get_buf(mut s: S) -> [u64] { s.buf }\nfn ok(mut a: [u64], r: [u64]) { let s = S { buf: a, ro: r }; let w = get_buf(mut s); w[0] = 1u64 }"
+    assert rr(sib, ".ok")? == "accepted"
+}
+
+test "temporary mut lender origins survive across block boundaries" {
+    let across = "${RR_H}fn bad(c: bool, r: [u64]) { let w = pick(mut mk(r)); if c { let _ = 1u64 }; w[0] = 1u64 }"
+    assert rr(across, ".bad")? == "cannot_mutate_immutable_borrow"
+
+    let lit = "${RR_H}fn bad(c: bool, r: [u64]) { let w = pick(mut H { s: r }); if c { let _ = 1u64 }; w[0] = 1u64 }"
+    assert rr(lit, ".bad")? == "cannot_mutate_immutable_borrow"
+
+    let field = "${RR_H}@derive(Copy) struct O { h: H }\nfn mko(r: [u64]) -> O { O { h: H { s: r } } }\nfn bad(c: bool, r: [u64]) { let w = pick(mut mko(r).h); if c { let _ = 1u64 }; w[0] = 1u64 }"
+    assert rr(field, ".bad")? == "cannot_mutate_immutable_borrow"
+
+    let nocopy = "struct N { s: [u64], tag: str }\nfn mkn(r: [u64]) -> N { N { s: r, tag: std.text.concat(\"a\", \"b\") } }\nfn pickn(mut n: N) -> [u64] { n.s }\nfn bad(c: bool, r: [u64]) { let w = pickn(mut mkn(r)); if c { let _ = 1u64 }; w[0] = 1u64 }"
+    assert rr(nocopy, ".bad")? == "cannot_mutate_immutable_borrow"
+
+    let branch = "${RR_H}fn bad(c: bool, r: [u64], mut o: [u64]) { let w = if c { pick(mut mk(r)) } else { o }; w[0] = 1u64 }"
+    assert rr(branch, ".bad")? == "cannot_mutate_immutable_borrow"
+
+    let hop2 = "${RR_H}fn bad(c: bool, r: [u64]) { let w = pick(mut mk(pick(mut mk(r)))); if c { let _ = 1u64 }; w[0] = 1u64 }"
+    assert rr(hop2, ".bad")? == "cannot_mutate_immutable_borrow"
+
+    let in_loop = "${RR_H}fn bad(r: [u64], mut o: [u64]) { let saved = o; let i = 0u64; while i < 2u64 { if i == 0u64 { saved = pick(mut mk(r)) }; i = i + 1u64 }; saved[0] = 1u64 }"
+    assert rr(in_loop, ".bad")? == "cannot_mutate_immutable_borrow"
+
+    let sd = "@derive(Copy) struct H { s: [[u64]] }\nfn mk(r: [[u64]]) -> H { H { s: r } }\nfn pick(mut h: H) -> [[u64]] { h.s }\nfn bad(c: bool, r: [[u64]], x: [u64]) { let w = pick(mut mk(r)); if c { let _ = 1u64 }; w[0] = x }"
+    assert rr(sd, ".bad")? == "cannot_mutate_immutable_borrow"
+
+    let mp_mk = "${RR_H}fn write_tmp(c: bool, mut h: H) { let w = pick(mut mk(h.s)); if c { let _ = 1u64 }; w[0] = 1u64 }"
+    assert rr(mp_mk, ".write_tmp")? == "cannot_mutate_immutable_borrow"
+
+    let mp_lit = "${RR_H}fn write_tmp(c: bool, mut h: H) { let w = pick(mut H { s: h.s }); if c { let _ = 1u64 }; w[0] = 1u64 }\nfn caller(r: [u64]) { let h = H { s: r }; write_tmp(true, mut h) }"
+    assert rr(mp_lit, ".write_tmp")? == "accepted"
+    assert rr(mp_lit, ".caller")? == "cannot_mutate_immutable_borrow"
+
+    let mp_mkm = "${RR_H}fn mkm(mut r: [u64]) -> H { H { s: r } }\nfn write_tmp(c: bool, mut h: H) { let w = pick(mut mkm(mut h.s)); if c { let _ = 1u64 }; w[0] = 1u64 }\nfn caller(r: [u64]) { let h = H { s: r }; write_tmp(true, mut h) }"
+    assert rr(mp_mkm, ".write_tmp")? == "accepted"
+    assert rr(mp_mkm, ".caller")? == "cannot_mutate_immutable_borrow"
+
+    let mv_lit = "${RR_H}fn write_mv(c: bool, move r: [u64]) { let w = pick(mut H { s: r }); if c { let _ = 1u64 }; w[0] = 1u64 }\nfn caller(r: [u64]) { let cp = r; write_mv(true, move cp) }"
+    assert rr(mv_lit, ".write_mv")? == "accepted"
+    assert rr(mv_lit, ".caller")? == "cannot_mutate_immutable_borrow"
+
+    let ok_mut = "${RR_H}fn ok(c: bool, mut a: [u64]) { let w = pick(mut H { s: a }); if c { let _ = 1u64 }; w[0] = 1u64 }"
+    assert rr(ok_mut, ".ok")? == "accepted"
+}
+
+test "split_at_mut keeps rebind and still tracks writes and upstream mut reborrows" {
+    let ok_tail = "fn ok(mut s: [u64]) { let x = s; let (a, b) = x.split_at_mut(1u64); x = b; a[0] = 1u64; x[0] = 2u64 }"
+    assert rr_split(ok_tail, ".ok")? == "accepted"
+
+    let mp = "${RR_H}fn write_sp(mut h: H, mut o: [u64]) { let s2 = h.s; let (a, _) = s2.split_at_mut(1u64); s2 = o; a[0] = 1u64 }\nfn caller(r: [u64], mut o: [u64]) { let h = H { s: r }; write_sp(mut h, mut o) }"
+    assert rr_split(mp, ".caller")? == "cannot_mutate_immutable_borrow"
+
+    let mv = "fn write_sp(move r: [u64], mut o: [u64]) { let s2 = r; let (a, _) = s2.split_at_mut(1u64); s2 = o; a[0] = 1u64 }\nfn caller(r: [u64], mut o: [u64]) { let cp = r; write_sp(move cp, mut o) }"
+    assert rr_split(mv, ".caller")? == "cannot_mutate_immutable_borrow"
+
+    let nest = "@derive(Copy) struct H { s: [[u64]] }\nfn write_n(mut h: H, mut o: [[u64]]) { let s2 = h.s; let (a, _) = s2.split_at_mut(1u64); s2 = o; a[0][0] = 1u64 }\nfn caller(r: [u64], mut o: [[u64]]) { let b = std.buf_new<[u64]>(); let cp = r; std.buf_push<[u64]>(mut b, move cp); let h = H { s: std.buf.slice_mut<[u64]>(mut b, 0u64, 1u64) }; write_n(mut h, mut o) }"
+    assert rr_split(nest, ".write_n")? == "accepted"
+    assert rr_split(nest, ".caller")? == "cannot_mutate_immutable_borrow"
+
+    let nest_esc = "fn bad(mut o: [view str]) -> std.Vec<view str> { let out = std.Vec.new<view str>(); let s0 = std.buf.slice_mut<view str>(mut out.items, 0u64, 0u64); let tmp = std.text.concat(\"a\", \"b\"); let s2 = s0; let (a, _) = s2.split_at_mut(0u64); s2 = o; a[0] = tmp; out }"
+    assert rr_split(nest_esc, ".bad")? == "view_escapes"
+
+    let upstream = "${RR_H}fn bad(mut h: H, mut o: [u64]) { let h2 = h; let w = pick(mut h2); let (a, _) = w.split_at_mut(1u64); h2.s = o; a[0] = 1u64 }"
+    assert rr_split(upstream, ".bad")? == "live_view"
+}

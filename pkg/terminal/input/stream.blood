@@ -286,26 +286,11 @@ priv fn ti_deadline_add(now: u64, delta: u64) -> u64 {
 priv fn clear_key_hold(mut d: Decoder) {
     d.key_hold_due = 0
     d.key_deferred = false
-    d.saved_hold_expired = false
 }
 
 @inline
 priv fn utf8_hold_expired(d: Decoder, now: u64) -> bool {
     d.mode is .Key && d.key_hold_due != 0 && now >= d.key_hold_due
-}
-
-@inline
-priv fn latch_saved_hold_expired(mut d: Decoder, now: u64) {
-    if d.saved_len == 0 {
-        d.saved_hold_expired = false
-    } else if d.key_hold_due != 0 && now >= d.key_hold_due {
-        d.saved_hold_expired = true
-    }
-}
-
-@inline
-priv fn hold_expires_before(d: Decoder, deadline: u64, now: u64) -> bool {
-    d.mode is .Key && (d.saved_hold_expired || (utf8_hold_expired(d, now) && (deadline == 0 || deadline >= d.key_hold_due)))
 }
 
 /// Arms `d.key_hold_due` once (without sliding) when `d.saved` plus `input[d.at..]` is solely a
@@ -385,10 +370,6 @@ priv fn ti_interrupt(input: [u8], mut d: Decoder, at: u64, lead: TiLead, now: u6
 /// Stop at an embedded ESC only if the preceding bytes do not already finish a key. A failed
 /// reply prefix goes to the regular grammar unchanged (including Alt+Escape, Alt+] and Alt+P).
 priv fn ti_stream_key(input: [u8], mut d: Decoder, final: bool, now: u64, trusted_report: bool) -> Event {
-    if d.saved_len > 0 && d.saved_hold_expired {
-        let k: TiPiece = ti_key_piece(d, b"", true, false)
-        return ti_commit_piece(input, mut d, k, true, now, false)
-    }
     let start: u64 = d.at
     let room: u64 = TI_SAVED_MAX - std.num.min(d.saved_len, TI_SAVED_CAP)
     let end: u64 = std.num.min(input.len(), start + room)
@@ -641,8 +622,7 @@ pub fn decoder_deadline(d: Decoder, len: u64, final: bool, now: u64) -> u64 {
                 d.key_hold_due
             } else {
                 let wait = if d.options.esc_timeout_ns == 0 { 1 } else { d.options.esc_timeout_ns }
-                let due = ti_deadline_add(now, wait)
-                if d.key_hold_due != 0 { std.num.min(due, d.key_hold_due) } else { due }
+                ti_deadline_add(now, wait)
             }
         } else { 0 },
     }
@@ -764,7 +744,7 @@ priv fn ti_starts_host_report(bytes: [u8]) -> bool {
 /// `ti_lead` interrupts an incomplete key prefix; returns `.None` if no such `ESC` exists or an
 /// earlier key completes before it.
 priv fn ti_find_lead(d: Decoder, input: [u8]) -> Option<(u64, TiLead)> {
-    if !(d.mode is .Key) || d.deferred_etx || (d.saved_len > 0 && d.saved_hold_expired) || d.at >= input.len() { return .None }
+    if !(d.mode is .Key) || d.deferred_etx || d.at >= input.len() { return .None }
     let start: u64 = d.at
     let room: u64 = TI_SAVED_MAX - std.num.min(d.saved_len, TI_SAVED_CAP)
     let end: u64 = std.num.min(input.len(), start + room)
@@ -927,18 +907,16 @@ priv fn ti_drain_queued_text(
     if !(d.mode is .Key) || d.at > bytes.len() || d.scan > bytes.len() || d.saved_len > TI_SAVED_CAP || d.paste_seg_n > 0 || d.paste_streaming || d.string_ready {
         ti_clamp(mut d, bytes.len())
     }
-    if d.saved_len == 0 { d.saved_hold_expired = false }
     let obs: u64 = std.num.min(observed, bytes.len())
     let prev: [u8] = bytes[0..obs]
     let ev: Event = next_event_at(prev, mut d, false, now)
     if !(ev is .None) && !trusted_report && observed != bytes.len() && !ti_at_needs_compact(d) {
-        if d.mode is .Key && !hold_expires_before(d, deadline, now) && deadline != 0 && now >= deadline && ti_has_promotable_str_at(d, prev) {
+        if d.mode is .Key && deadline != 0 && now >= deadline && ti_has_promotable_str_at(d, prev) {
             let _ = ti_stream_key(prev, mut d, true, deadline, false)
         }
         if d.mode is .String {
             decoder_expire(mut d, now)
         }
-        latch_saved_hold_expired(mut d, now)
         if d.mode is .Key && !ti_at_needs_compact(d) {
             ti_commit_queued_string(bytes, mut d, now)
         }
@@ -951,8 +929,6 @@ priv fn ti_drain_queued_text(
             observed = bytes.len()
             deadline = decoder_deadline(d, bytes.len(), false, now)
         }
-    } else {
-        latch_saved_hold_expired(mut d, now)
     }
     ev
 }
@@ -995,7 +971,6 @@ priv fn ti_decode_step(
         && (d.at < observed || d.saved_len > 0 || !(d.mode is .Key))
         && ti_starts_host_report(bytes[observed..bytes.len()])
     {
-        latch_saved_hold_expired(mut d, now)
         let prev: [u8] = bytes[0..observed]
         let ev_pre: Event = loop (step: u8 = 0, key_due: u64 = deadline, expired_str: bool = false) {
             if step >= 2 || (d.at >= observed && d.saved_len == 0 && d.mode is .Key) {
@@ -1012,7 +987,7 @@ priv fn ti_decode_step(
             }
             let esc_prefix: bool = (d.saved_len > 0 && d.saved[0] == 27)
                 || (d.at < observed && std.bytes.find_byte(prev, d.at, observed, 27) < observed)
-            if !expired_str && !esc_prefix && !d.saved_hold_expired && (key_due == 0 || now < key_due) {
+            if !expired_str && !esc_prefix && !utf8_hold_expired(d, now) && (key_due == 0 || now < key_due) {
                 break .None
             }
             let flush_now: u64 = if key_due != 0 && now >= key_due { key_due } else { now }
@@ -1051,51 +1026,19 @@ priv fn ti_decode_step(
     let due_before: u64 = ti_mode_deadline(d.mode)
     let hold_before: u64 = d.key_hold_due
     let def_before: bool = d.key_deferred
-    if d.saved_len == 0 { d.saved_hold_expired = false }
     let obs: u64 = std.num.min(observed, bytes.len())
-    if d.mode is .Key && !hold_expires_before(d, deadline, now) && deadline != 0 && now >= deadline && ti_has_promotable_str(d, bytes[0..obs]) {
+    if d.mode is .Key && deadline != 0 && now >= deadline && ti_has_promotable_str(d, bytes[0..obs]) {
         let _ = next_event_at(bytes[0..obs], mut d, true, deadline)
     }
-    let was_saved_expired: bool = d.saved_hold_expired
-    if d.mode is .String && d.key_hold_due != 0 {
-        decoder_expire(mut d, now)
-    }
-    let hold_due: u64 = d.key_hold_due
-    let hold_flush: bool = d.mode is .Key && !d.deferred_etx
-        && (was_saved_expired || utf8_hold_expired(d, now))
-        && d.at <= obs && (d.at < obs || d.saved_len > 0)
-    let wait_hit: Option<u64> = if hold_flush && !was_saved_expired {
-        match ti_find_lead(d, bytes[0..obs]) {
-            .Some((hit, .Wait)) if hit > d.at || d.saved_len > 0 => .Some(hit),
-            _ => .None,
-        }
-    } else {
-        .None
-    }
-    if wait_hit is .None {
-        latch_saved_hold_expired(mut d, now)
-    }
-    let split_wait: bool = false
-    let first: Event = if hold_flush {
-        let flush_end: u64 = wait_hit ?? (if d.saved_len > 0 { d.at } else { obs })
-        let ev_old = ti_next_event_at(bytes[0..flush_end], mut d, true, now, false)
-        if ev_old is .None {
-            latch_saved_hold_expired(mut d, now)
-            ti_next_event_at(bytes, mut d, false, now, trusted_report)
-        } else {
-            split_wait = wait_hit is .Some
-            ev_old
-        }
-    } else {
-        ti_next_event_at(bytes, mut d, false, now, trusted_report)
-    }
+    let first: Event = ti_next_event_at(bytes, mut d, false, now, trusted_report)
     if first is .None && ti_at_needs_compact(d) {
         return .None
     }
     let mode_changed: bool = ti_mode_tag(d.mode) != mode_before || ti_mode_deadline(d.mode) != due_before
-    let hold_changed: bool = d.key_hold_due != hold_before || d.key_deferred != def_before
+    let hold_changed: bool = d.key_deferred != def_before || (d.key_deferred && d.key_hold_due != hold_before)
     let hold_open: bool = hold_changed && d.key_deferred && d.key_hold_due != 0 && now < d.key_hold_due
-    let flushed: bool = expired && first is .None && !mode_changed && !hold_open
+    let hold_overdue: bool = d.key_deferred && utf8_hold_expired(d, now)
+    let flushed: bool = first is .None && ((expired && !mode_changed && !hold_open) || hold_overdue)
     let ev: Event = if flushed { ti_next_event_at(bytes, mut d, true, now, trusted_report) } else { first }
     if !(ev is .None) && d.text_i < d.text_n && d.mode is .Key && !ti_at_needs_compact(d) && d.at < bytes.len() {
         ti_commit_queued_string(bytes, mut d, now)
@@ -1104,22 +1047,7 @@ priv fn ti_decode_step(
         }
     }
     let done: bool = flushed && ev is .None
-    if split_wait {
-        let anchor = if deadline != 0 && deadline < hold_due { deadline } else { hold_due }
-        let new_dl = decoder_deadline(d, bytes.len(), false, anchor)
-        if now >= new_dl && !ti_at_needs_compact(d) && ti_has_promotable_str(d, bytes[0..obs]) {
-            let _ = ti_stream_key(bytes[0..obs], mut d, true, new_dl, false)
-            decoder_expire(mut d, now)
-            if d.mode is .String { kind, deadline: _ } {
-                ti_scan_string_payload(bytes, mut d, kind)
-            }
-            deadline = decoder_deadline(d, bytes.len(), false, now)
-        } else if !unchanged {
-            deadline = decoder_deadline(d, bytes.len(), false, now)
-        } else {
-            deadline = new_dl
-        }
-    } else if !(ev is .None) || !unchanged || deadline == 0 || expired || mode_changed || hold_changed {
+    if !(ev is .None) || !unchanged || deadline == 0 || expired || mode_changed || hold_changed {
         deadline = decoder_deadline(d, bytes.len(), done, now)
     }
     observed = bytes.len()

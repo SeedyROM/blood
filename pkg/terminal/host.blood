@@ -169,13 +169,11 @@ priv fn host_frame_deadline(h: Host) -> u64 {
 }
 
 /// Whether `h` enforces its absolute deadline before scanning newly arrived bytes: committed
-/// modes (`Paste`, `String`, `CsiDrain`), deferred held UTF-8 prefixes, and promotable pending
-/// string introducers (matching `decoder_expire`, `key_hold_due`, and `ti_has_promotable_str` in
-/// `input/stream.blood`).
+/// modes (`Paste`, `String`, `CsiDrain`) plus promotable pending string introducers (matching
+/// `decoder_expire` and `ti_has_promotable_str` in `input/stream.blood`).
 priv fn host_has_committed_frame(h: Host) -> bool {
     let obs: u64 = std.num.min<u64>(h.frame_stream.observed, h.frame_buf.len())
     !(h.frame_stream.cursor.mode is InputMode.Key)
-        || (h.frame_stream.cursor.key_deferred && h.frame_stream.cursor.key_hold_due != 0)
         || (obs > 0u64 && ti_has_promotable_str(h.frame_stream.cursor, h.frame_buf.view_of()[0u64..obs]))
 }
 
@@ -345,7 +343,7 @@ pub fn Host.sync_input_deadline(mut h: Host, due: u64) {
         h.frame_stream.deadline = std.num.max<u64>(h.frame_stream.deadline, due)
     }
     let d: Decoder = h.frame_stream.cursor
-    if d.mode is .Key && d.key_hold_due != 0 {
+    if d.mode is .Key && d.key_deferred && d.key_hold_due != 0 {
         d.key_hold_due = std.num.max(d.key_hold_due, due)
     }
     d.mode = match d.mode {
@@ -860,9 +858,7 @@ priv fn host_take_pending_resize(mut h: Host) -> i32 {
 /// Filters a non-negative readiness mask from `wait_ex` through `h`'s framing deferral (matching
 /// `Host.read_from`): while `host_defer_report(h)` holds, fresh `WAIT_RESIZE`/`WAIT_RESUMED` bits
 /// are buffered onto `h` and stripped so callers do not observe them mid-frame. Also avoids expiring
-/// an uncommitted escape prefix (including a held UTF-8 prefix waiting on a trailing `ESC`) when
-/// `WAIT_INPUT` is ready; deferred valid incomplete UTF-8 prefixes are committed via
-/// `host_has_committed_frame` and expire at their absolute deadline.
+/// an uncommitted escape/UTF-8 prefix when `WAIT_INPUT` is ready.
 priv fn host_filter_wait_ready(mut h: Host, ready: i32) -> i32 {
     if !h.active { return ready }
     let has_in: bool = (ready & WAIT_INPUT) != 0i32

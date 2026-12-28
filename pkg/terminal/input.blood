@@ -318,9 +318,6 @@ pub struct Decoder {
     /// True when `decoder_deadline` returns `key_hold_due` directly instead of waking at
     /// `options.esc_timeout_ns` first.
     priv key_deferred: bool = false,
-    /// True once a saved UTF-8 prefix's `key_hold_due` has elapsed so `ti_stream_key` flushes
-    /// `saved` alone before scanning `input[at..]`, without holding `observed` behind `bytes.len()`.
-    priv saved_hold_expired: bool = false,
     /// Absolute monotonic deadline (`0` when unset) for a held incomplete UTF-8 prefix, anchored
     /// once on entry so later bytes cannot slide it past the cap.
     priv key_hold_due: u64 = 0,

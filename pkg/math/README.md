@@ -33,11 +33,14 @@ Pure-Blood 2D/3D vectors, column-major matrices, Hamilton quaternions, affine tr
   - `perspective_rh_zo`, `orthographic_rh_zo`: depth `[0, 1]` (Metal, Vulkan, WebGPU, DX12).
   - `perspective_rh_no`, `orthographic_rh_no`: depth `[-1, 1]` (OpenGL).
   - `perspective_infinite_reverse_rh`: depth `[1, 0]` (reverse-Z, infinite far plane).
-- **Double precision:** `DVec2`/`DVec3`/`DVec4`, `DMat3`/`DMat4`, and `DQuat` mirror the
-  `f32` API in `f64` with the same column-major layout, right-handed basis, and clip-space
-  projection conventions. `DVec*` lengths and normalization use max-component scaling,
-  `DMat3`/`DMat4` `try_inverse` uses partial-pivoted Gauss-Jordan elimination, and
-  `solve(m, b)` uses partial-pivoted Gaussian elimination. All six types convert with
+- **Double precision:** `DVec2`/`DVec3`/`DVec4`, `DMat3`/`DMat4`, and `DQuat` use
+  `f64` with the same column-major layout, right-handed basis, and clip-space projection
+  conventions. `DVec*` lengths and normalization use max-component scaling;
+  `DMat3.try_inverse` / `DMat4.try_inverse` and `DMat3.solve` / `DMat4.solve` share one
+  partial-pivoted Gaussian elimination kernel with power-of-two row/column equilibration and
+  a cancellation-based singularity bound. `DQuat` mirrors `Quat` conversion and
+  interpolation behavior, adding `from_mat3`, `to_axis_angle`, and direct-quaternion
+  `to_euler` (no `neg`, `canon`, `integrate`, or `to_mat4`). All six types convert with
   `from_f32` and `to_f32`.
 
 ## Files & Types

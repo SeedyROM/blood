@@ -114,22 +114,31 @@ pub fn DQuat.from_rotation_arc(from: DVec3, to: DVec3) -> DQuat {
         .None => return DQuat.IDENTITY
     }
     let d = f.dot(t)
+    if d < 0.0 {
+        let s = f.add(t)
+        let axis = match f.cross(s).try_normalize() {
+            .Some(v) => v,
+            .None => {
+                let raw = if f.x.abs() < 0.9 {
+                    DVec3.new(0.0, f.z, -f.y)
+                } else {
+                    DVec3.new(-f.z, 0.0, f.x)
+                }
+                match raw.try_normalize() {
+                    .Some(v) => v,
+                    .None => return DQuat.IDENTITY
+                }
+            }
+        }
+        let sh = 0.5 * f.sub(t).length()
+        let ch = 0.5 * s.length()
+        let q = DQuat.from_xyzw(axis.x * sh, axis.y * sh, axis.z * sh, ch)
+        return q.try_normalize() ?? DQuat.IDENTITY
+    }
     let c = f.cross(t)
     let w = 1.0 + d
-    let c2 = c.length_sq()
-    if d <= -1.0 + 1.0e-12 || (c2 == 0.0 && w <= 1.0e-12) {
-        let raw = if f.x.abs() < 0.9 {
-            DVec3.new(0.0, f.z, -f.y)
-        } else {
-            DVec3.new(-f.z, 0.0, f.x)
-        }
-        let axis = match raw.try_normalize() {
-            .Some(v) => v
-            .None => return DQuat.IDENTITY
-        }
-        return DQuat { x: axis.x, y: axis.y, z: axis.z, w: 0.0 }
-    }
-    let qlen = std.f64.sqrt(c2 + w * w)
+    let qlen = std.f64.sqrt(c.length_sq() + w * w)
+    if !(qlen > 0.0) || !std.f64.is_finite(qlen) { return DQuat.IDENTITY }
     DQuat { x: c.x / qlen, y: c.y / qlen, z: c.z / qlen, w: w / qlen }
 }
 
@@ -214,18 +223,10 @@ pub fn DQuat.conjugate(q: DQuat) -> DQuat {
 /// or underflow. Returns `.None` for zero or any non-finite component.
 @inline
 pub fn DQuat.try_normalize(q: DQuat) -> Option<DQuat> {
-    if !q.is_finite() { return .None }
-    let m = std.f64.max(
-        std.f64.max(q.x.abs(), q.y.abs()),
-        std.f64.max(q.z.abs(), q.w.abs()),
-    )
-    if m == 0.0 { return .None }
-    let x = q.x / m
-    let y = q.y / m
-    let z = q.z / m
-    let w = q.w / m
-    let d = std.f64.sqrt(x * x + y * y + z * z + w * w)
-    .Some(DQuat { x: x / d, y: y / d, z: z / d, w: w / d })
+    match DVec4.new(q.x, q.y, q.z, q.w).try_normalize() {
+        .Some(v) => .Some(DQuat { x: v.x, y: v.y, z: v.z, w: v.w }),
+        .None => .None
+    }
 }
 
 /// Normalizes `q`, returning `DQuat.IDENTITY` for zero or any non-finite component.
@@ -283,10 +284,19 @@ pub fn DQuat.mul_vec3(q: DQuat, v: DVec3) -> DVec3 {
     let m20 = 2.0 * (xz - wy)
     let m21 = 2.0 * (yz + wx)
     let m22 = (ww + zz) - (xx + yy)
+    let r00 = m00 / n2
+    let r01 = m01 / n2
+    let r02 = m02 / n2
+    let r10 = m10 / n2
+    let r11 = m11 / n2
+    let r12 = m12 / n2
+    let r20 = m20 / n2
+    let r21 = m21 / n2
+    let r22 = m22 / n2
     DVec3.new(
-        (m00 * v.x + m01 * v.y + m02 * v.z) / n2,
-        (m10 * v.x + m11 * v.y + m12 * v.z) / n2,
-        (m20 * v.x + m21 * v.y + m22 * v.z) / n2,
+        r00 * v.x + r01 * v.y + r02 * v.z,
+        r10 * v.x + r11 * v.y + r12 * v.z,
+        r20 * v.x + r21 * v.y + r22 * v.z,
     )
 }
 
@@ -310,8 +320,21 @@ pub fn DQuat.nlerp(a: DQuat, b: DQuat, t: f64) -> DQuat {
     cand.try_normalize() ?? DQuat.IDENTITY
 }
 
+priv fn nlerp_short_f64(qa: DQuat, qb: DQuat, t: f64) -> DQuat {
+    let cand = DQuat {
+        x: qa.x + (qb.x - qa.x) * t
+        y: qa.y + (qb.y - qa.y) * t
+        z: qa.z + (qb.z - qa.z) * t
+        w: qa.w + (qb.w - qa.w) * t
+    }
+    if !cand.is_finite() { return qa }
+    cand.try_normalize() ?? DQuat.IDENTITY
+}
+
 /// Shortest-path spherical linear interpolation between `a` and `b`.
-/// Falls back to normalized linear interpolation when inputs are nearly identical.
+/// Uses the chord-based angle `2 * atan2(|b - a|, |b + a|)` so tiny separations retain full
+/// `f64` precision, and falls back to normalized linear interpolation only when the inputs
+/// are nearly identical (`theta < 1e-6` within `[-1, 1]`) or non-finite.
 pub fn DQuat.slerp(a: DQuat, b: DQuat, t: f64) -> DQuat {
     let qa = a.normalize_or_identity()
     if !std.f64.is_finite(t) { return qa }
@@ -322,19 +345,14 @@ pub fn DQuat.slerp(a: DQuat, b: DQuat, t: f64) -> DQuat {
     } else {
         qb0
     }
-    let dot = raw_dot.abs()
-    if dot > 0.9995 {
-        let cand = DQuat {
-            x: qa.x + (qb.x - qa.x) * t
-            y: qa.y + (qb.y - qa.y) * t
-            z: qa.z + (qb.z - qa.z) * t
-            w: qa.w + (qb.w - qa.w) * t
-        }
-        if !cand.is_finite() { return qa }
-        return cand.try_normalize() ?? DQuat.IDENTITY
+    let diff = DQuat { x: qb.x - qa.x, y: qb.y - qa.y, z: qb.z - qa.z, w: qb.w - qa.w }
+    let sum = DQuat { x: qb.x + qa.x, y: qb.y + qa.y, z: qb.z + qa.z, w: qb.w + qa.w }
+    let theta = 2.0 * std.f64.atan2(diff.length(), sum.length())
+    if theta == 0.0 || (theta < 1.0e-6 && t.abs() <= 1.0) {
+        return nlerp_short_f64(qa, qb, t)
     }
-    let theta = std.f64.acos(dot)
     let (sin_theta, cos_theta) = std.f64.sin_cos(theta)
+    if sin_theta == 0.0 { return nlerp_short_f64(qa, qb, t) }
     let b_ang = t * theta
     if !std.f64.is_finite(b_ang) { return qa }
     let (sb, cb) = std.f64.sin_cos(b_ang)
@@ -392,91 +410,45 @@ pub fn DQuat.to_axis_angle(q: DQuat) -> (DVec3, f64) {
     (axis, angle)
 }
 
+@inline
+priv fn wrap_pi_f64(x: f64) -> f64 {
+    if x > std.f64.PI { return x - std.f64.TAU }
+    if x < -std.f64.PI { return x + std.f64.TAU }
+    x
+}
+
 /// Extracts intrinsic Tait-Bryan angles `(a, b, c)` in radians for `order`, matching
-/// `from_euler`. Gimbal-lock cases set the third angle to `0.0`.
+/// `from_euler`, via a direct quaternion decomposition that stays accurate near gimbal lock.
+/// Gimbal-lock cases set the third angle to `0.0`; angles are normalized to `[-PI, PI]`.
 pub fn DQuat.to_euler(q: DQuat, order: EulerRot) -> DVec3 {
-    let m = q.to_mat3()
-    let r00 = m.x_axis.x
-    let r10 = m.x_axis.y
-    let r20 = m.x_axis.z
-    let r01 = m.y_axis.x
-    let r11 = m.y_axis.y
-    let r21 = m.y_axis.z
-    let r02 = m.z_axis.x
-    let r12 = m.z_axis.y
-    let r22 = m.z_axis.z
-    match order {
-        .Xyz => {
-            let sb = std.f64.clamp(r02, -1.0, 1.0)
-            let cb = std.f64.sqrt(r00 * r00 + r01 * r01)
-            let a = if cb < 1.0e-12 { std.f64.atan2(r10 * sb, r11) } else { std.f64.atan2(-r12, r22) }
-            let c = if cb < 1.0e-12 { 0.0 } else { std.f64.atan2(-r01, r00) }
-            let b = if cb < 1.0e-12 {
-                if sb >= 0.0 { std.f64.PI * 0.5 } else { -std.f64.PI * 0.5 }
-            } else {
-                std.f64.asin(sb)
-            }
-            DVec3.new(a, b, c)
-        }
-        .Xzy => {
-            let sb = std.f64.clamp(-r01, -1.0, 1.0)
-            let cb = std.f64.sqrt(r11 * r11 + r21 * r21)
-            let a = if cb < 1.0e-12 { std.f64.atan2(-r12, r22) } else { std.f64.atan2(r21, r11) }
-            let c = if cb < 1.0e-12 { 0.0 } else { std.f64.atan2(r02, r00) }
-            let b = if cb < 1.0e-12 {
-                if sb >= 0.0 { std.f64.PI * 0.5 } else { -std.f64.PI * 0.5 }
-            } else {
-                std.f64.asin(sb)
-            }
-            DVec3.new(a, b, c)
-        }
-        .Yxz => {
-            let sb = std.f64.clamp(-r12, -1.0, 1.0)
-            let cb = std.f64.sqrt(r10 * r10 + r11 * r11)
-            let a = if cb < 1.0e-12 { std.f64.atan2(-r20, r00) } else { std.f64.atan2(r02, r22) }
-            let c = if cb < 1.0e-12 { 0.0 } else { std.f64.atan2(r10, r11) }
-            let b = if cb < 1.0e-12 {
-                if sb >= 0.0 { std.f64.PI * 0.5 } else { -std.f64.PI * 0.5 }
-            } else {
-                std.f64.asin(sb)
-            }
-            DVec3.new(a, b, c)
-        }
-        .Yzx => {
-            let sb = std.f64.clamp(r10, -1.0, 1.0)
-            let cb = std.f64.sqrt(r00 * r00 + r20 * r20)
-            let a = if cb < 1.0e-12 { std.f64.atan2(r02, r22) } else { std.f64.atan2(-r20, r00) }
-            let c = if cb < 1.0e-12 { 0.0 } else { std.f64.atan2(-r12, r11) }
-            let b = if cb < 1.0e-12 {
-                if sb >= 0.0 { std.f64.PI * 0.5 } else { -std.f64.PI * 0.5 }
-            } else {
-                std.f64.asin(sb)
-            }
-            DVec3.new(a, b, c)
-        }
-        .Zxy => {
-            let sb = std.f64.clamp(r21, -1.0, 1.0)
-            let cb = std.f64.sqrt(r01 * r01 + r11 * r11)
-            let a = if cb < 1.0e-12 { std.f64.atan2(r10, r00) } else { std.f64.atan2(-r01, r11) }
-            let c = if cb < 1.0e-12 { 0.0 } else { std.f64.atan2(-r20, r22) }
-            let b = if cb < 1.0e-12 {
-                if sb >= 0.0 { std.f64.PI * 0.5 } else { -std.f64.PI * 0.5 }
-            } else {
-                std.f64.asin(sb)
-            }
-            DVec3.new(a, b, c)
-        }
-        .Zyx => {
-            let sb = std.f64.clamp(-r20, -1.0, 1.0)
-            let cb = std.f64.sqrt(r00 * r00 + r10 * r10)
-            let a = if cb < 1.0e-12 { std.f64.atan2(-r01, r11) } else { std.f64.atan2(r10, r00) }
-            let c = if cb < 1.0e-12 { 0.0 } else { std.f64.atan2(r21, r22) }
-            let b = if cb < 1.0e-12 {
-                if sb >= 0.0 { std.f64.PI * 0.5 } else { -std.f64.PI * 0.5 }
-            } else {
-                std.f64.asin(sb)
-            }
-            DVec3.new(a, b, c)
-        }
+    let u = q.try_normalize() ?? DQuat.IDENTITY
+    let signs: (u64, u64, u64, f64) = match order {
+        .Xyz => (0u64, 1u64, 2u64, 1.0)
+        .Yzx => (1u64, 2u64, 0u64, 1.0)
+        .Zxy => (2u64, 0u64, 1u64, 1.0)
+        .Zyx => (2u64, 1u64, 0u64, -1.0)
+        .Yxz => (1u64, 0u64, 2u64, -1.0)
+        .Xzy => (0u64, 2u64, 1u64, -1.0)
     }
+    let (i, j, k, eps) = signs
+    let qc: [f64; 4] = [u.w, u.x, u.y, u.z]
+    let qi = qc[i + 1]
+    let qj = qc[j + 1]
+    let qk = qc[k + 1]
+    let a0 = u.w - qj
+    let b0 = qk - eps * qi
+    let c0 = qj + u.w
+    let d0 = -(qk + eps * qi)
+    let n1 = std.f64.hypot(a0, b0)
+    let n2 = std.f64.hypot(c0, d0)
+    let b = 2.0 * std.f64.atan2(n2, n1) - std.f64.PI * 0.5
+    let thp = std.f64.atan2(b0, a0)
+    let thm = std.f64.atan2(d0, c0)
+    if n1 < 1.0e-15 {
+        return DVec3.new(wrap_pi_f64(-eps * (thm + thm)), b, 0.0)
+    }
+    if n2 < 1.0e-15 {
+        return DVec3.new(wrap_pi_f64(-eps * (thp + thp)), b, 0.0)
+    }
+    DVec3.new(wrap_pi_f64(-eps * (thp + thm)), b, wrap_pi_f64(thp - thm))
 }

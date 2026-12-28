@@ -8,12 +8,15 @@ namespace math
 @derive(Eq, Copy)
 priv enum ClipDepth { ZeroToOne, Signed }
 
+priv const EXP_ZERO_F64: i32 = -10000
+
 @inline
-priv fn row_major3_f64(m: DMat3) -> [f64; 9] {
+priv fn row_major3_f64(m: DMat3) -> [f64; 16] {
     [
         m.x_axis.x, m.y_axis.x, m.z_axis.x,
         m.x_axis.y, m.y_axis.y, m.z_axis.y,
         m.x_axis.z, m.y_axis.z, m.z_axis.z,
+        0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
     ]
 }
 
@@ -27,134 +30,374 @@ priv fn row_major4_f64(m: DMat4) -> [f64; 16] {
     ]
 }
 
-/// Gaussian elimination with partial pivoting; returns `false` on singular or non-finite input.
-priv fn solve_linear_f64(mut a: [f64], mut b: [f64], n: u64) -> bool {
-    let i: u64 = 0
-    while i < n {
-        let pivot = i
-        let best = a[i * n + i].abs()
-        let r = i + 1
-        while r < n {
-            let mag = a[r * n + i].abs()
-            if mag > best {
-                best = mag
-                pivot = r
-            }
-            r += 1
-        }
-        if !(best > 0.0) || !std.f64.is_finite(best) { return false }
-        if pivot != i {
-            let k: u64 = 0
-            while k < n {
-                let tmp = a[i * n + k]
-                a[i * n + k] = a[pivot * n + k]
-                a[pivot * n + k] = tmp
-                k += 1
-            }
-            let tb = b[i]
-            b[i] = b[pivot]
-            b[pivot] = tb
-        }
-        let diag = a[i * n + i]
-        if !std.f64.is_finite(diag) { return false }
-        let r2 = i + 1
-        while r2 < n {
-            let factor = a[r2 * n + i] / diag
-            a[r2 * n + i] = 0.0
-            let c = i + 1
-            while c < n {
-                a[r2 * n + c] = a[r2 * n + c] - factor * a[i * n + c]
-                c += 1
-            }
-            b[r2] = b[r2] - factor * b[i]
-            r2 += 1
-        }
-        i += 1
+/// Unbiased floor-log2 exponent of positive finite `|x|` (`-10000` for zero).
+priv fn unbiased_exp_f64(ax: f64) -> i32 {
+    if ax == 0.0 { return EXP_ZERO_F64 }
+    let mag = ax.abs()
+    let bits = mag.to_bits()
+    let biased = ((bits >> 52) & 0x7ff).to_i32()
+    if biased != 0 { return biased - 1023 }
+    let scaled = mag * std.f64.from_bits(0x4350_0000_0000_0000u64)
+    let sb = ((scaled.to_bits() >> 52) & 0x7ff).to_i32()
+    sb - 1077
+}
+
+/// Exact multiplication by `2^k` across the full `f64` exponent range, including subnormals;
+/// underflow returns zero and overflow returns infinity without integer wrap-around.
+priv fn pow2_scale_f64(x: f64, k: i32) -> f64 {
+    if x == 0.0 || k == 0 || !std.f64.is_finite(x) { return x }
+    let v = x
+    let rem = k
+    while rem > 1023 {
+        v *= std.f64.from_bits(2046u64 << 52)
+        if !std.f64.is_finite(v) { return v }
+        rem -= 1023
     }
-    let ii = n
-    while ii > 0 {
-        ii -= 1
-        let sum = b[ii]
-        let c = ii + 1
+    while rem < -1074 {
+        v *= std.f64.from_bits(1u64)
+        if v == 0.0 { return v }
+        rem += 1074
+    }
+    if rem > 0 {
+        v *= std.f64.from_bits(((rem + 1023).to_u64()) << 52)
+    } else if rem < -1022 {
+        v *= std.f64.from_bits(1u64 << ((rem + 1074).to_u64()))
+    } else if rem < 0 {
+        v *= std.f64.from_bits(((rem + 1023).to_u64()) << 52)
+    }
+    v
+}
+
+/// Computes per-row and per-column power-of-two scaling exponents so every scaled entry stays
+/// below `2.0`; tries row-first and column-first equilibration and keeps the assignment whose
+/// smallest nonzero scaled exponent stays furthest from underflow (row-first on ties).
+/// Writes `re` in `scales[0..4]` and `ce` in `scales[4..8]`.
+priv fn equilibrate_f64(a: [f64; 16], n: u64, mut scales: [i32; 9]) -> bool {
+    let e: [i32; 16] = [EXP_ZERO_F64; 16]
+    let rm: [i32; 4] = [EXP_ZERO_F64; 4]
+    let cm: [i32; 4] = [EXP_ZERO_F64; 4]
+    let r: u64 = 0
+    while r < n {
+        let c: u64 = 0
         while c < n {
-            sum = sum - a[ii * n + c] * b[c]
+            let ev = unbiased_exp_f64(a[r * n + c])
+            e[r * n + c] = ev
+            if ev > rm[r] { rm[r] = ev }
+            if ev > cm[c] { cm[c] = ev }
             c += 1
         }
-        b[ii] = sum / a[ii * n + ii]
-        if !std.f64.is_finite(b[ii]) { return false }
+        if rm[r] == EXP_ZERO_F64 { return false }
+        r += 1
+    }
+    let c0: u64 = 0
+    while c0 < n {
+        if cm[c0] == EXP_ZERO_F64 { return false }
+        c0 += 1
+    }
+    let rre: [i32; 4] = [0; 4]
+    let rce: [i32; 4] = [0; 4]
+    let r1: u64 = 0
+    while r1 < n {
+        rre[r1] = rm[r1]
+        r1 += 1
+    }
+    let c1: u64 = 0
+    while c1 < n {
+        let m = EXP_ZERO_F64
+        let r2: u64 = 0
+        while r2 < n {
+            let ev = e[r2 * n + c1]
+            if ev != EXP_ZERO_F64 {
+                let adj = ev - rre[r2]
+                if adj > m { m = adj }
+            }
+            r2 += 1
+        }
+        rce[c1] = m
+        c1 += 1
+    }
+    let cre: [i32; 4] = [0; 4]
+    let cce: [i32; 4] = [0; 4]
+    let c2: u64 = 0
+    while c2 < n {
+        cce[c2] = cm[c2]
+        c2 += 1
+    }
+    let r3: u64 = 0
+    while r3 < n {
+        let m = EXP_ZERO_F64
+        let c3: u64 = 0
+        while c3 < n {
+            let ev = e[r3 * n + c3]
+            if ev != EXP_ZERO_F64 {
+                let adj = ev - cce[c3]
+                if adj > m { m = adj }
+            }
+            c3 += 1
+        }
+        cre[r3] = m
+        r3 += 1
+    }
+    let min_row: i32 = 10000
+    let min_col: i32 = 10000
+    let r4: u64 = 0
+    while r4 < n {
+        let c4: u64 = 0
+        while c4 < n {
+            let ev = e[r4 * n + c4]
+            if ev != EXP_ZERO_F64 {
+                let sr = ev - rre[r4] - rce[c4]
+                if sr < min_row { min_row = sr }
+                let sc = ev - cre[r4] - cce[c4]
+                if sc < min_col { min_col = sc }
+            }
+            c4 += 1
+        }
+        r4 += 1
+    }
+    let r5: u64 = 0
+    if min_row >= min_col {
+        while r5 < n {
+            scales[r5] = rre[r5]
+            scales[4 + r5] = rce[r5]
+            r5 += 1
+        }
+    } else {
+        while r5 < n {
+            scales[r5] = cre[r5]
+            scales[4 + r5] = cce[r5]
+            r5 += 1
+        }
     }
     true
 }
 
-/// Gauss-Jordan inversion with partial pivoting into row-major `inv`; returns `false` when
-/// singular or non-finite.
-priv fn invert_square_f64(mut a: [f64], mut inv: [f64], n: u64) -> bool {
-    let i: u64 = 0
-    while i < n {
-        let j: u64 = 0
-        while j < n {
-            inv[i * n + j] = if i == j { 1.0 } else { 0.0 }
-            j += 1
+/// Scales `a` (row-major `n x n`) and `rhs` (row-major `n x nrhs`) in place, then runs
+/// partial-pivoted Gaussian elimination and back-substitution on the equilibrated system.
+/// Tracks a per-entry elimination cancellation bound so exact singular matrices are rejected.
+/// When `scale_rhs` is set, `rhs` rows are scaled by `2^(bias - re[r])` with a global `bias`
+/// stored in `scales[8]`; otherwise `rhs` is left unscaled.
+priv fn gauss_solve_f64(
+    mut a: [f64; 16],
+    mut rhs: [f64; 16],
+    n: u64,
+    nrhs: u64,
+    scale_rhs: bool,
+    mut scales: [i32; 9],
+) -> bool {
+    if !equilibrate_f64(a, n, mut scales) { return false }
+    let r: u64 = 0
+    while r < n {
+        let c: u64 = 0
+        while c < n {
+            let idx = r * n + c
+            a[idx] = pow2_scale_f64(a[idx], -(scales[r] + scales[4 + c]))
+            c += 1
         }
-        i += 1
+        r += 1
     }
+    if scale_rhs {
+        let min_e: i32 = 10000
+        let max_e: i32 = -10000
+        let r1: u64 = 0
+        while r1 < n {
+            let k: u64 = 0
+            while k < nrhs {
+                let rv = rhs[r1 * nrhs + k]
+                if rv != 0.0 {
+                    let ev = unbiased_exp_f64(rv) - scales[r1]
+                    if ev > max_e { max_e = ev }
+                    if ev < min_e { min_e = ev }
+                }
+                k += 1
+            }
+            r1 += 1
+        }
+        let bias: i32 = 0
+        if max_e == -10000 {
+            bias = 0
+        } else {
+            let lo_shift = -1074 - min_e
+            let hi_shift = 1023 - max_e
+            if lo_shift > hi_shift {
+                bias = hi_shift
+            } else if lo_shift > 0 {
+                bias = lo_shift
+            } else if hi_shift < 0 {
+                bias = hi_shift
+            }
+        }
+        scales[8] = bias
+        let r2: u64 = 0
+        while r2 < n {
+            let k2: u64 = 0
+            while k2 < nrhs {
+                rhs[r2 * nrhs + k2] = pow2_scale_f64(rhs[r2 * nrhs + k2], bias - scales[r2])
+                k2 += 1
+            }
+            r2 += 1
+        }
+    }
+    let err: [f64; 16] = [0.0; 16]
     let col: u64 = 0
     while col < n {
         let pivot = col
         let best = a[col * n + col].abs()
-        let r = col + 1
-        while r < n {
-            let mag = a[r * n + col].abs()
+        let sr: u64 = col + 1
+        while sr < n {
+            let mag = a[sr * n + col].abs()
             if mag > best {
                 best = mag
-                pivot = r
+                pivot = sr
             }
-            r += 1
+            sr += 1
         }
         if !(best > 0.0) || !std.f64.is_finite(best) { return false }
+        if best <= 4.0 * n.to_f64() * std.f64.EPSILON * err[pivot * n + col] { return false }
         if pivot != col {
-            let k: u64 = 0
-            while k < n {
-                let tmp = a[col * n + k]
-                a[col * n + k] = a[pivot * n + k]
-                a[pivot * n + k] = tmp
-                let tinv = inv[col * n + k]
-                inv[col * n + k] = inv[pivot * n + k]
-                inv[pivot * n + k] = tinv
-                k += 1
+            let k3: u64 = 0
+            while k3 < n {
+                let tmp = a[col * n + k3]
+                a[col * n + k3] = a[pivot * n + k3]
+                a[pivot * n + k3] = tmp
+                let terr = err[col * n + k3]
+                err[col * n + k3] = err[pivot * n + k3]
+                err[pivot * n + k3] = terr
+                k3 += 1
+            }
+            let k4: u64 = 0
+            while k4 < nrhs {
+                let tr = rhs[col * nrhs + k4]
+                rhs[col * nrhs + k4] = rhs[pivot * nrhs + k4]
+                rhs[pivot * nrhs + k4] = tr
+                k4 += 1
             }
         }
         let diag = a[col * n + col]
         if !std.f64.is_finite(diag) { return false }
-        let k2: u64 = 0
-        while k2 < n {
-            a[col * n + k2] = a[col * n + k2] / diag
-            inv[col * n + k2] = inv[col * n + k2] / diag
-            k2 += 1
-        }
-        let r2: u64 = 0
-        while r2 < n {
-            if r2 != col {
-                let factor = a[r2 * n + col]
-                if factor != 0.0 {
-                    let k3: u64 = 0
-                    while k3 < n {
-                        a[r2 * n + k3] = a[r2 * n + k3] - factor * a[col * n + k3]
-                        inv[r2 * n + k3] = inv[r2 * n + k3] - factor * inv[col * n + k3]
-                        k3 += 1
-                    }
+        let er: u64 = col + 1
+        while er < n {
+            let factor = a[er * n + col] / diag
+            a[er * n + col] = 0.0
+            if factor != 0.0 {
+                if !std.f64.is_finite(factor) { return false }
+                let factor_abs = factor.abs()
+                let diag_abs = diag.abs()
+                let factor_err = (err[er * n + col] + factor_abs * err[col * n + col]) / diag_abs
+                    + std.f64.EPSILON * factor_abs
+                let ec: u64 = col + 1
+                while ec < n {
+                    let old = a[er * n + ec]
+                    let piv = a[col * n + ec]
+                    let eold = std.f64.max(err[er * n + ec], old.abs())
+                    let epiv = std.f64.max(err[col * n + ec], piv.abs())
+                    a[er * n + ec] = old - factor * piv
+                    err[er * n + ec] = eold + factor_abs * epiv + factor_err * piv.abs()
+                    ec += 1
+                }
+                let rk: u64 = 0
+                while rk < nrhs {
+                    rhs[er * nrhs + rk] = rhs[er * nrhs + rk] - factor * rhs[col * nrhs + rk]
+                    rk += 1
                 }
             }
-            r2 += 1
+            er += 1
         }
         col += 1
     }
-    let idx: u64 = 0
-    while idx < n * n {
-        if !std.f64.is_finite(inv[idx]) { return false }
-        idx += 1
+    let colk: u64 = 0
+    while colk < nrhs {
+        let ii = n
+        while ii > 0 {
+            ii -= 1
+            let sumv = rhs[ii * nrhs + colk]
+            let c2: u64 = ii + 1
+            while c2 < n {
+                sumv = sumv - a[ii * n + c2] * rhs[c2 * nrhs + colk]
+                c2 += 1
+            }
+            let diag2 = a[ii * n + ii]
+            if !std.f64.is_finite(diag2) || diag2 == 0.0 { return false }
+            let res = sumv / diag2
+            if !std.f64.is_finite(res) { return false }
+            rhs[ii * nrhs + colk] = res
+        }
+        colk += 1
     }
     true
+}
+
+/// Copies the equilibrated entries of `a` (row-major `n x n`) into a fresh fixed array.
+@cold
+priv fn scaled_entries_f64(a: [f64; 16], n: u64, scales: [i32; 9]) -> [f64; 16] {
+    let out: [f64; 16] = [0.0; 16]
+    let r: u64 = 0
+    while r < n {
+        let c: u64 = 0
+        while c < n {
+            let idx = r * n + c
+            out[idx] = pow2_scale_f64(a[idx], -(scales[r] + scales[4 + c]))
+            c += 1
+        }
+        r += 1
+    }
+    out
+}
+
+@inline
+priv fn det3_entries_f64(
+    a00: f64, a01: f64, a02: f64,
+    a10: f64, a11: f64, a12: f64,
+    a20: f64, a21: f64, a22: f64,
+) -> f64 {
+    a00 * (a11 * a22 - a12 * a21) - a01 * (a10 * a22 - a12 * a20) + a02 * (a10 * a21 - a11 * a20)
+}
+
+@cold
+priv fn det3_scaled_f64(m: DMat3) -> f64 {
+    let a = row_major3_f64(m)
+    let scales: [i32; 9] = [0; 9]
+    if !equilibrate_f64(a, 3, mut scales) { return 0.0 }
+    let s = scaled_entries_f64(a, 3, scales)
+    let det = det3_entries_f64(
+        s[0], s[1], s[2],
+        s[3], s[4], s[5],
+        s[6], s[7], s[8],
+    )
+    let exp = scales[0] + scales[1] + scales[2] + scales[4] + scales[5] + scales[6]
+    pow2_scale_f64(det, exp)
+}
+
+@cold
+priv fn det4_scaled_f64(m: DMat4) -> f64 {
+    let a = row_major4_f64(m)
+    let scales: [i32; 9] = [0; 9]
+    if !equilibrate_f64(a, 4, mut scales) { return 0.0 }
+    let s = scaled_entries_f64(a, 4, scales)
+    let m0 = det3_entries_f64(
+        s[5], s[6], s[7],
+        s[9], s[10], s[11],
+        s[13], s[14], s[15],
+    )
+    let m1 = det3_entries_f64(
+        s[4], s[6], s[7],
+        s[8], s[10], s[11],
+        s[12], s[14], s[15],
+    )
+    let m2 = det3_entries_f64(
+        s[4], s[5], s[7],
+        s[8], s[9], s[11],
+        s[12], s[13], s[15],
+    )
+    let m3 = det3_entries_f64(
+        s[4], s[5], s[6],
+        s[8], s[9], s[10],
+        s[12], s[13], s[14],
+    )
+    let det = s[0] * m0 - s[1] * m1 + s[2] * m2 - s[3] * m3
+    let exp = scales[0] + scales[1] + scales[2] + scales[3] +
+        scales[4] + scales[5] + scales[6] + scales[7]
+    pow2_scale_f64(det, exp)
 }
 
 @inline
@@ -312,30 +555,66 @@ pub fn DMat3.determinant(m: DMat3) -> f64 {
     let cx = xy * yz - xz * yy
     let cy = xz * yx - xx * yz
     let cz = xx * yy - xy * yx
-    zx * cx + zy * cy + zz * cz
+    let det = zx * cx + zy * cy + zz * cz
+    if std.f64.is_finite(det) || !m.is_finite() { return det }
+    det3_scaled_f64(m)
 }
 
 /// Returns the inverse of `m`, or `.None` if `m` is singular, non-finite, or its inverse overflows.
+/// Rows and columns are power-of-two equilibrated before elimination; pivots at or below the
+/// accumulated cancellation bound `4 * n * f64.EPSILON * err` are treated as numerically singular.
 pub fn DMat3.try_inverse(m: DMat3) -> Option<DMat3> {
     if !m.is_finite() { return .None }
     let a = row_major3_f64(m)
-    let inv: [f64; 9] = [0.0; 9]
-    if !invert_square_f64(mut a, mut inv, 3) { return .None }
+    let rhs: [f64; 16] = [
+        1.0, 0.0, 0.0,
+        0.0, 1.0, 0.0,
+        0.0, 0.0, 1.0,
+        0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    ]
+    let scales: [i32; 9] = [0; 9]
+    if !gauss_solve_f64(mut a, mut rhs, 3, 3, false, mut scales) { return .None }
+    let re0 = scales[0]; let re1 = scales[1]; let re2 = scales[2]
+    let ce0 = scales[4]; let ce1 = scales[5]; let ce2 = scales[6]
+    let i00 = pow2_scale_f64(rhs[0], -(ce0 + re0))
+    let i01 = pow2_scale_f64(rhs[1], -(ce0 + re1))
+    let i02 = pow2_scale_f64(rhs[2], -(ce0 + re2))
+    let i10 = pow2_scale_f64(rhs[3], -(ce1 + re0))
+    let i11 = pow2_scale_f64(rhs[4], -(ce1 + re1))
+    let i12 = pow2_scale_f64(rhs[5], -(ce1 + re2))
+    let i20 = pow2_scale_f64(rhs[6], -(ce2 + re0))
+    let i21 = pow2_scale_f64(rhs[7], -(ce2 + re1))
+    let i22 = pow2_scale_f64(rhs[8], -(ce2 + re2))
+    if !std.f64.is_finite(i00) || !std.f64.is_finite(i01) || !std.f64.is_finite(i02)
+        || !std.f64.is_finite(i10) || !std.f64.is_finite(i11) || !std.f64.is_finite(i12)
+        || !std.f64.is_finite(i20) || !std.f64.is_finite(i21) || !std.f64.is_finite(i22) {
+        return .None
+    }
     .Some(DMat3.from_cols(
-        DVec3.new(inv[0], inv[3], inv[6]),
-        DVec3.new(inv[1], inv[4], inv[7]),
-        DVec3.new(inv[2], inv[5], inv[8]),
+        DVec3.new(i00, i10, i20),
+        DVec3.new(i01, i11, i21),
+        DVec3.new(i02, i12, i22),
     ))
 }
 
-/// Solves `m * x = b` with partial-pivoted Gaussian elimination; returns `.None` when
-/// `m` is singular or any input or result is non-finite.
+/// Solves `m * x = b` with row/column equilibration and partial-pivoted Gaussian elimination;
+/// returns `.None` when `m` is numerically singular (pivot at or below the accumulated
+/// cancellation bound `4 * n * f64.EPSILON * err`) or any input or result is non-finite.
 pub fn DMat3.solve(m: DMat3, b: DVec3) -> Option<DVec3> {
     if !m.is_finite() || !b.is_finite() { return .None }
     let a = row_major3_f64(m)
-    let rhs: [f64; 3] = [b.x, b.y, b.z]
-    if !solve_linear_f64(mut a, mut rhs, 3) { return .None }
-    .Some(DVec3.new(rhs[0], rhs[1], rhs[2]))
+    let rhs: [f64; 16] = [
+        b.x, b.y, b.z,
+        0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    ]
+    let scales: [i32; 9] = [0; 9]
+    if !gauss_solve_f64(mut a, mut rhs, 3, 1, true, mut scales) { return .None }
+    let bias = scales[8]
+    let x0 = pow2_scale_f64(rhs[0], -scales[4] - bias)
+    let x1 = pow2_scale_f64(rhs[1], -scales[5] - bias)
+    let x2 = pow2_scale_f64(rhs[2], -scales[6] - bias)
+    if !std.f64.is_finite(x0) || !std.f64.is_finite(x1) || !std.f64.is_finite(x2) { return .None }
+    .Some(DVec3.new(x0, x1, x2))
 }
 
 /// A 64-bit column-major 4x4 matrix (128 bytes, `@repr(C)`). Defaults to identity.
@@ -556,31 +835,68 @@ pub fn DMat4.determinant(m: DMat4) -> f64 {
     let vx = cx * dw - dx * cw
     let vy = cy * dw - dy * cw
     let vz = cz * dw - dz * cw
-    (sx * vx + sy * vy + sz * vz) + (tx * ux + ty * uy + tz * uz)
+    let det = (sx * vx + sy * vy + sz * vz) + (tx * ux + ty * uy + tz * uz)
+    if std.f64.is_finite(det) || !m.is_finite() { return det }
+    det4_scaled_f64(m)
 }
 
 /// Returns the inverse of `m`, or `.None` if `m` is singular, non-finite, or its inverse overflows.
+/// Rows and columns are power-of-two equilibrated before elimination; pivots at or below the
+/// accumulated cancellation bound `4 * n * f64.EPSILON * err` are treated as numerically singular.
 pub fn DMat4.try_inverse(m: DMat4) -> Option<DMat4> {
     if !m.is_finite() { return .None }
     let a = row_major4_f64(m)
-    let inv: [f64; 16] = [0.0; 16]
-    if !invert_square_f64(mut a, mut inv, 4) { return .None }
+    let rhs: [f64; 16] = [
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ]
+    let scales: [i32; 9] = [0; 9]
+    if !gauss_solve_f64(mut a, mut rhs, 4, 4, false, mut scales) { return .None }
+    let out: [f64; 16] = [0.0; 16]
+    let r: u64 = 0
+    while r < 4 {
+        let c: u64 = 0
+        while c < 4 {
+            let idx = r * 4 + c
+            let val = pow2_scale_f64(rhs[idx], -(scales[4 + r] + scales[c]))
+            if !std.f64.is_finite(val) { return .None }
+            out[idx] = val
+            c += 1
+        }
+        r += 1
+    }
     .Some(DMat4.from_cols(
-        DVec4.new(inv[0], inv[4], inv[8], inv[12]),
-        DVec4.new(inv[1], inv[5], inv[9], inv[13]),
-        DVec4.new(inv[2], inv[6], inv[10], inv[14]),
-        DVec4.new(inv[3], inv[7], inv[11], inv[15]),
+        DVec4.new(out[0], out[4], out[8], out[12]),
+        DVec4.new(out[1], out[5], out[9], out[13]),
+        DVec4.new(out[2], out[6], out[10], out[14]),
+        DVec4.new(out[3], out[7], out[11], out[15]),
     ))
 }
 
-/// Solves `m * x = b` with partial-pivoted Gaussian elimination; returns `.None` when
-/// `m` is singular or any input or result is non-finite.
+/// Solves `m * x = b` with row/column equilibration and partial-pivoted Gaussian elimination;
+/// returns `.None` when `m` is numerically singular (pivot at or below the accumulated
+/// cancellation bound `4 * n * f64.EPSILON * err`) or any input or result is non-finite.
 pub fn DMat4.solve(m: DMat4, b: DVec4) -> Option<DVec4> {
     if !m.is_finite() || !b.is_finite() { return .None }
     let a = row_major4_f64(m)
-    let rhs: [f64; 4] = [b.x, b.y, b.z, b.w]
-    if !solve_linear_f64(mut a, mut rhs, 4) { return .None }
-    .Some(DVec4.new(rhs[0], rhs[1], rhs[2], rhs[3]))
+    let rhs: [f64; 16] = [
+        b.x, b.y, b.z, b.w,
+        0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    ]
+    let scales: [i32; 9] = [0; 9]
+    if !gauss_solve_f64(mut a, mut rhs, 4, 1, true, mut scales) { return .None }
+    let bias = scales[8]
+    let x0 = pow2_scale_f64(rhs[0], -scales[4] - bias)
+    let x1 = pow2_scale_f64(rhs[1], -scales[5] - bias)
+    let x2 = pow2_scale_f64(rhs[2], -scales[6] - bias)
+    let x3 = pow2_scale_f64(rhs[3], -scales[7] - bias)
+    if !std.f64.is_finite(x0) || !std.f64.is_finite(x1)
+        || !std.f64.is_finite(x2) || !std.f64.is_finite(x3) {
+        return .None
+    }
+    .Some(DVec4.new(x0, x1, x2, x3))
 }
 
 /// Right-handed view matrix looking from `eye` along `dir` (`dir` maps to `-Z`).
@@ -681,15 +997,21 @@ priv fn orthographic_rh_f64(
         .ZeroToOne => 1.0 / d
         .Signed => 2.0 / d
     }
+    let sx_sum = right + left
+    let tx = if std.f64.is_finite(sx_sum) { -(sx_sum / w) } else { -(right / w + left / w) }
+    let sy_sum = top + bottom
+    let ty = if std.f64.is_finite(sy_sum) { -(sy_sum / h) } else { -(top / h + bottom / h) }
+    let sz_sum = z_near + z_far
+    let tz_signed = if std.f64.is_finite(sz_sum) { sz_sum / d } else { z_near / d + z_far / d }
     let tz = match depth {
         .ZeroToOne => z_near / d
-        .Signed => (z_near + z_far) / d
+        .Signed => tz_signed
     }
     let out = DMat4.from_cols(
         DVec4.new(2.0 / w, 0.0, 0.0, 0.0),
         DVec4.new(0.0, 2.0 / h, 0.0, 0.0),
         DVec4.new(0.0, 0.0, sz, 0.0),
-        DVec4.new(-(right + left) / w, -(top + bottom) / h, tz, 1.0),
+        DVec4.new(tx, ty, tz, 1.0),
     )
     if !out.is_finite() { return DMat4.IDENTITY }
     out

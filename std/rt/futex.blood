@@ -1,8 +1,7 @@
 /// Timed waits on a 32-bit word, paired with the wake intrinsics in `std/sync/atomic.blood`.
 namespace std.rt;
 
-/// Timed 0-FD wait: Linux `syscall(SYS_futex, ...)` (`202` x86-64, `98` aarch64) and
-/// `getauxval(AT_PLATFORM)` for syscall-free architecture lookup, Darwin's public
+/// Timed 0-FD wait: Linux `syscall(SYS_futex, ...)` (`202` x86-64, `98` aarch64), Darwin's public
 /// `os_sync_wait_on_address_with_timeout` (libSystem, macOS 14.4+ / iOS 17.4+ / tvOS 17.4+ /
 /// visionOS 1.1+ / watchOS 10.4+), and POSIX `nanosleep` for the bounded backoff used when a
 /// native timed wait is absent or fails persistently.
@@ -17,7 +16,6 @@ priv shareable extern service WaitSys {
         uaddr2: u64,
         val3: u32,
     ) -> i64 = "syscall";
-    @target(os: "linux") priv fn getauxval(kind: u64) -> u64 = "getauxval"
     @target(os: "macos") fn os_sync_wait_timeout(
         addr: u64,
         val: u64,
@@ -116,69 +114,16 @@ pub fn linux_futex_nr_from_word(word: u64) -> Option<i64> {
     }
 }
 
-/// Linux `AT_PLATFORM` auxiliary vector key (`<linux/auxvec.h>`): pointer to the kernel-supplied
-/// NUL-terminated platform string, read in-process by `getauxval` with zero syscalls.
-priv const LINUX_AT_PLATFORM: u64 = 15
-priv const LINUX_AT_PLATFORM_CAP: u64 = 16
-
-/// Parses a NUL-terminated Linux `AT_PLATFORM` C string at `ptr` into `std.rt.host_cpu_word()`'s
-/// encoding (`1` = `x86_64`, `2` = `aarch64`, `0` = null, unterminated within
-/// `LINUX_AT_PLATFORM_CAP`, or unrecognized). Stops at the first NUL byte so it never reads past
-/// the string.
-@overflow(trap)
-priv fn linux_platform_cstr_arch_word(ptr: u64) -> u64 {
-    if ptr == 0 { return 0 }
-    let buf: [u8; 16] = [0; 16]
-    let len: u64 = 0
-    while len < LINUX_AT_PLATFORM_CAP {
-        let b = rt_load_u8(ptr, len)
-        if b == 0 { break }
-        buf[len] = b
-        len += 1
-    }
-    if len == LINUX_AT_PLATFORM_CAP { return 0 }
-    let arch = te_parse_machine_bytes(buf, 0, len)
-    if arch == TE_ARCH_X86_64 { 1 } else if arch == TE_ARCH_AARCH64 { 2 } else { 0 }
-}
-
-/// Queries the Linux CPU architecture from `getauxval(AT_PLATFORM)` without issuing a syscall,
-/// returning `1` (`x86_64`), `2` (`aarch64`), or `0` when absent or unrecognized.
-priv fn linux_auxv_arch_word() -> u64 {
-    if std.os.target() is .Linux {
-        let ptr = provide { WaitSys } { WaitSys.getauxval(LINUX_AT_PLATFORM) }
-        linux_platform_cstr_arch_word(ptr)
-    } else {
-        0
-    }
-}
-
-/// Finishes a cold Linux `SYS_futex` lookup from `aux_word`, calling `uname_arch_word()` only when
-/// `aux_word` is absent or unrecognized, and caching only a recognized word in TLS.
-priv fn resolve_linux_futex_cold(aux_word: u64) -> Option<i64> {
-    let word = if linux_futex_nr_from_word(aux_word) is .Some {
-        aux_word
-    } else if std.os.target() is .Linux {
-        uname_arch_word()
-    } else {
-        0
-    }
-    let nr = linux_futex_nr_from_word(word)
-    if nr is .Some { std.rt.set_host_cpu_word(word) }
-    nr
-}
-
-/// Resolves Linux `SYS_futex` from `std.rt.host_cpu_word()`, then the syscall-free
-/// `getauxval(AT_PLATFORM)` probe, and finally the shared `std.rt` `uname(2)` probe when
-/// `AT_PLATFORM` is absent or unrecognized. Never falls back to `x86_64`, caches a failed or
-/// unknown probe, or calls step-counted helpers outside `std.rt`.
+/// Resolves Linux `SYS_futex` from `std.rt.host_cpu_word()` or the shared `std.rt` host-arch
+/// probe (`getauxval(AT_PLATFORM)` with `uname(2)` fallback) without falling back to `x86_64`,
+/// caching a failed/unknown probe, or calling step-counted helpers outside `std.rt`.
 priv fn resolve_linux_futex_nr() -> Option<i64> {
     let cached = linux_futex_nr_from_word(std.rt.host_cpu_word())
     if cached is .Some { return cached }
-    if std.os.target() is .Linux {
-        resolve_linux_futex_cold(linux_auxv_arch_word())
-    } else {
-        .None
-    }
+    let word = if std.os.target() is .Linux { host_arch_word() } else { 0 }
+    let nr = linux_futex_nr_from_word(word)
+    if nr is .Some { std.rt.set_host_cpu_word(word) }
+    nr
 }
 
 /// Classifies Linux `syscall(SYS_futex, FUTEX_WAIT_PRIVATE, ...)` return value `rc` and `errno`.

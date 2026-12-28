@@ -366,7 +366,7 @@ priv fn write_unit_runtime(rt: RtInput, image: CrashImage) -> str fails { BodyGa
     let exports = mode is RtMode.Library || mode is RtMode.HostExport
     let pal = ptr_bytes(target_ptr_width(target))
     let out: str = str_cap_seed(75000u64, "source_filename = \"blood\"\n; Shared per-unit runtime\n")
-    out.push("target datalayout = \"${shard_layout(target)}\"\ntarget triple = \"${rt.target}\"\n")
+    push_target_header(mut out, target, rt.target)
     let decls: Vec<EmitRow> = Vec.new()
     if target_is_windows(target) {
         push_c_decls(mut decls, [
@@ -485,6 +485,7 @@ priv fn write_unit_runtime(rt: RtInput, image: CrashImage) -> str fails { BodyGa
     } else {
         if target_is_windows(target) {
             push_windows_f16_libcalls(mut out)
+            push_windows_i128_div_libcalls(mut out, target)
         }
         if mode is .HostExport && target_is_darwin(target) {
             push_darwin_shared_tls_accessors(mut out)

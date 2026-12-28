@@ -38,8 +38,12 @@ typedef struct {
     LayerRequest request;
     uint32_t requested_w, requested_h;
     bool closed;
+    bool remapping;
+    uint64_t remap_retry_ns;
     char app_id[256]; // from the opening title: later titles do not rename the app
 } WaylandRegistry;
+
+#define WL_LAYER_REMAP_BACKOFF_NS 1000000000uLL
 
 static WaylandRegistry *wayland_registry(const LinuxShell *s) {
     return s->wl_reg ? wl_registry_get_user_data(s->wl_reg) : NULL;
@@ -1196,7 +1200,7 @@ static void layer_closed(void *data, struct zwlr_layer_surface_v1 *surface) {
     }
     bool was_visible = ui_shell_core_is_visible(&s->core);
     ui_shell_core_set_visible(&s->core, false);
-    if (was_visible && was_configured) {
+    if (was_visible && was_configured && !reg->remapping) {
         // Notify the app/Runner without treating an output close as a user-initiated EV_QUIT.
         ui_linux_push(s, (HostEvent){ .kind = UI_EV_HIDDEN, .t_ns = mono_ns() });
         ui_linux_wake(s);
@@ -1263,7 +1267,8 @@ static void apply_empty_input_region(LinuxShell *s) {
 static void reg_global(void *d, struct wl_registry *reg, uint32_t name, const char *iface, uint32_t ver) {
     WaylandRegistry *state = d;
     LinuxShell *s = state->shell;
-    if (s->is_panel && !state->manager && strcmp(iface, zwlr_layer_shell_v1_interface.name) == 0) {
+    // Freeze role before s->wl_surf exists; Wayland forbids changing a surface's role.
+    if (s->is_panel && !s->wl_surf && !state->manager && strcmp(iface, zwlr_layer_shell_v1_interface.name) == 0) {
         state->manager = wl_registry_bind(reg, name, &zwlr_layer_shell_v1_interface, ver < 4u ? ver : 4u);
     } else if (strcmp(iface, wl_compositor_interface.name) == 0 && !s->wl_comp) {
         uint32_t bind_ver = ver < 4u ? ver : 4u;
@@ -1299,6 +1304,7 @@ static void reg_global(void *d, struct wl_registry *reg, uint32_t name, const ch
             wl_clip_ensure_device(s);
         }
     } else if (strcmp(iface, wl_output_interface.name) == 0 && ver >= 2u) {
+        state->remap_retry_ns = 0uLL;
         uint32_t i = 0;
         while (i < s->out_n && s->wl_out[i]) i++;
         struct wl_output *out = i < MAX_OUTPUTS ? wl_registry_bind(reg, name, &wl_output_interface, ver < 3u ? ver : 3u) : NULL;
@@ -1612,9 +1618,15 @@ UI_LINUX_INTERNAL bool wayland_frame_ready(LinuxShell *s) {
     return !s->frame_cb && !atomic_load_explicit(&s->dead, memory_order_acquire) && !ui_shell_core_is_closing(&s->core);
 }
 
+UI_LINUX_INTERNAL void wayland_clear_remap_backoff(LinuxShell *s) {
+    WaylandRegistry *reg = wayland_registry(s);
+    if (reg) reg->remap_retry_ns = 0uLL;
+}
+
 UI_LINUX_INTERNAL uint64_t wayland_set_visible(LinuxShell *s) {
     WaylandRegistry *reg = wayland_registry(s);
     if (!ui_shell_core_is_visible(&s->core)) {
+        if (reg) reg->remap_retry_ns = 0uLL;
         // Let the last presentation finish before unmapping. Otherwise the
         // Vulkan FIFO can wait forever for its frame callback on remap.
         // A window no output shows gets no callback: its swapchain cannot be used again.
@@ -1638,9 +1650,14 @@ UI_LINUX_INTERNAL uint64_t wayland_set_visible(LinuxShell *s) {
         // Unmapping resets all layer state and hiding destroyed the toplevel (or layer surface).
         // Replay or recreate the role object and input region before the empty remap commit.
         if (!reg) goto fail;
+        // Avoid a delete_id wakeup busy-loop when the compositor immediately closes layer remaps.
+        if (reg->manager && reg->remap_retry_ns != 0uLL && mono_ns() < reg->remap_retry_ns) {
+            ui_shell_core_set_visible(&s->core, false);
+            return 0;
+        }
+        reg->remapping = true;
         if (reg->manager) {
-            if (reg->surface) layer_apply(s, reg);
-            else if (!create_layer(s, reg)) goto fail;
+            if (!create_layer(s, reg)) goto fail;
         } else if (!create_toplevel(s, reg->app_id)) {
             goto fail;
         }
@@ -1652,11 +1669,19 @@ UI_LINUX_INTERNAL uint64_t wayland_set_visible(LinuxShell *s) {
             if (reg->manager && reg->closed) goto fail;
         }
         if (!s->configured) goto fail;
+        reg->remapping = false;
+        reg->remap_retry_ns = 0uLL;
     }
     return 1;
 fail:
     ui_shell_core_set_visible(&s->core, false);
-    if (reg && reg->manager) destroy_layer(reg);
+    if (reg) {
+        reg->remapping = false;
+        if (reg->manager) {
+            destroy_layer(reg);
+            if (!s->dead) reg->remap_retry_ns = mono_ns() + WL_LAYER_REMAP_BACKOFF_NS;
+        }
+    }
     destroy_toplevel(s);
     if (!s->dead && s->wl_dpy && wl_display_flush(s->wl_dpy) < 0 && errno != EAGAIN) shell_die(s);
     return 0;

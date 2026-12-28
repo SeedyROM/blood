@@ -235,6 +235,12 @@ static bool push_locked(LinuxShell *s, HostEvent ev) {
         ui_inbox_latch_quit(&s->quit_pending, &s->quit_pending_mods, &s->quit_pending_ns, ev.mods, ev.t_ns);
         return true;
     }
+    if (ev.kind == UI_EV_HIDDEN) {
+        if (!s->hidden_pending && push_core_locked(s, ev)) return true;
+        s->hidden_pending = true;
+        if (ev.t_ns > s->hidden_pending_ns) s->hidden_pending_ns = ev.t_ns;
+        return true;
+    }
     return push_core_locked(s, ev);
 }
 
@@ -247,6 +253,14 @@ static bool flush_quit_locked(LinuxShell *s) {
         return true;
     }
     return false;
+}
+
+static void flush_hidden_locked(LinuxShell *s) {
+    if (!s->hidden_pending) return;
+    if (push_core_locked(s, (HostEvent){ .kind = UI_EV_HIDDEN, .t_ns = s->hidden_pending_ns })) {
+        s->hidden_pending = false;
+        s->hidden_pending_ns = 0uLL;
+    }
 }
 
 static bool repaint_live_locked(const LinuxShell *s) {
@@ -277,7 +291,7 @@ static bool repaint_due_locked(const LinuxShell *s) {
 // With no shell event waiting, every queued post is older than the next one to arrive.
 // Runs on posting threads too, so it reads only what s->mu guards.
 static void sync_post_lead_locked(LinuxShell *s) {
-    if (s->head != s->tail || s->repaint_pending) return;
+    if (s->head != s->tail || s->hidden_pending || s->repaint_pending) return;
     LinuxPosts *p = &s->posts;
     p->lead = (p->tail + INBOX_CAP - p->head) % INBOX_CAP + (p->quit_pending ? 1u : 0u);
 }
@@ -1352,6 +1366,7 @@ static inline uint64_t linux_finish_drain_repaint(
 static uint64_t drain_inbox(LinuxShell *s, HostEvent *ev_buf, uint64_t ev_cap) {
     uint64_t written = 0;
     pthread_mutex_lock(&s->mu);
+    flush_hidden_locked(s);
     (void)flush_quit_locked(s);
     while (written < ev_cap) {
         bool shell_event = s->head != s->tail;
@@ -1378,6 +1393,13 @@ static uint64_t drain_inbox(LinuxShell *s, HostEvent *ev_buf, uint64_t ev_cap) {
             if (repaint_live_locked(s)) s->repaint_pending = resize_queued_locked(s);
         }
         ev_buf[written++] = popped;
+    }
+    if (s->hidden_pending && s->head == s->tail && written < ev_cap) {
+        ev_buf[written++] = (HostEvent){ .kind = UI_EV_HIDDEN, .t_ns = s->hidden_pending_ns };
+        s->hidden_pending = false;
+        s->hidden_pending_ns = 0uLL;
+    } else {
+        flush_hidden_locked(s);
     }
     written = ui_inbox_finish_drain_quit(&s->quit_pending, &s->quit_pending_mods, &s->quit_pending_ns, s->head, s->tail, ev_buf, written, ev_cap);
     if (s->quit_pending) (void)flush_quit_locked(s);
@@ -1428,7 +1450,7 @@ uint64_t blood_linux_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, ui
     if (s->kind == UI_SURFACE_HEADLESS) {
         pthread_mutex_lock(&s->mu);
         bool custom = s->custom_headless;
-        bool empty = s->head == s->tail && !s->quit_pending && s->posts.head == s->posts.tail;
+        bool empty = s->head == s->tail && !s->quit_pending && !s->hidden_pending && s->posts.head == s->posts.tail;
         bool bounded = custom && s->max_frames > 0;
         pthread_mutex_unlock(&s->mu);
         if (!custom) return headless_next_event(s, ev_buf);
@@ -1438,7 +1460,7 @@ uint64_t blood_linux_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, ui
         uint64_t n = drain_events(s, host, ev_buf, ev_cap);
         if (n > 0 || !bounded) return n;
         pthread_mutex_lock(&s->mu);
-        bool still_empty = s->head == s->tail && !s->quit_pending && s->posts.head == s->posts.tail;
+        bool still_empty = s->head == s->tail && !s->quit_pending && !s->hidden_pending && s->posts.head == s->posts.tail;
         if (ui_shell_core_is_closing(&s->core) || !still_empty || s->max_frames <= 0) {
             pthread_mutex_unlock(&s->mu);
             return 0;
@@ -1460,7 +1482,7 @@ uint64_t blood_linux_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, ui
     uint64_t now = mono_ns();
     pthread_mutex_lock(&s->mu);
     bool is_dead = atomic_load_explicit(&s->dead, memory_order_acquire);
-    bool inbox_empty = s->head == s->tail && !s->quit_pending;
+    bool inbox_empty = s->head == s->tail && !s->quit_pending && !s->hidden_pending;
     bool empty = inbox_empty && s->posts.head == s->posts.tail && !repaint_ready_locked(s);
     bool drive_ticks = linux_live_drive_ticks(s->animating, s->live_frame_limit, s->live_quit_sent, !ui_shell_core_is_visible(&s->core), is_dead);
     pthread_mutex_unlock(&s->mu);
@@ -2000,14 +2022,17 @@ uint64_t blood_linux_present(
                          strokes, stroke_count, images, image_count, clips, clip_count, flags, sidebar_w_milli);
 }
 
-// Shows or hides the window; 1 when it changed. Wayland unmaps by committing no buffer, and maps
-
-// Shows or hides the window; 1 when it changed. Wayland unmaps by committing no buffer, and maps
-// again once the compositor configures the next commit and a present attaches a frame.
+// Shows or hides the window; returns 1 when a live windowed shell is in the requested state
+// (0 when invalid, dead, headless, or a Wayland remap fails). Wayland unmaps by committing no
+// buffer, and maps again once the compositor configures the next commit and a present attaches.
 uint64_t blood_linux_set_visible(uint64_t host, uint64_t visible) {
     BORROW_SHELL(s, host);
     bool want_visible = visible != 0;
-    if (!s || s->dead || s->kind == UI_SURFACE_HEADLESS || ui_shell_core_is_visible(&s->core) == want_visible) return 0;
+    if (!s || s->dead || s->kind == UI_SURFACE_HEADLESS) return 0;
+    if (ui_shell_core_is_visible(&s->core) == want_visible) {
+        if (!want_visible && s->kind == UI_SURFACE_WAYLAND) wayland_clear_remap_backoff(s);
+        return 1;
+    }
     ui_shell_core_set_visible(&s->core, want_visible);
     if (s->kind == UI_SURFACE_XCB) {
         x11_set_visible(s);
@@ -2259,6 +2284,8 @@ uint64_t blood_ui_adopt(uint64_t host) {
     s->quit_pending = false;
     s->quit_pending_mods = 0u;
     s->quit_pending_ns = 0uLL;
+    s->hidden_pending = false;
+    s->hidden_pending_ns = 0uLL;
     s->repaint_pending = false;
     s->repaint_turn = 0u;
     for (uint32_t src = s->head; src != s->tail; src = (src + 1u) % INBOX_CAP) {

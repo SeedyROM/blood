@@ -5437,6 +5437,14 @@ priv fn bt_handle_host_event(
         return true
     }
     let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return false }
+    if ev.kind == ui.EV_HIDDEN {
+        app.wins[wi].pending_show = false
+        app.wins[wi].visible = false
+        app.wins[wi].model.is_focused = false
+        bt_blur_win_pointer_state(mut app.wins[wi], now_ns)
+        bt_check_resident_liveness(mut app)
+        return true
+    }
     if ev.kind == ui.engine.EV_QUIT {
         if (ev.mods & bt_UI_QUIT_APP) != 0u32 {
             if app.quitting || bt_any_win_confirming_quit(app.wins.view_of()) || app.quit_prompted_this_tick {

@@ -417,7 +417,7 @@ priv fn write_unit_runtime(rt: RtInput, image: CrashImage) -> str fails { BodyGa
     out.push(rt_singletons_defined_for(mode, link, target))
     push_trap_and_format_strings(mut out, link)
     push_arena_globals(mut out, mode, target, link, true, rt.arena_capacity_bytes)
-    push_fail_runtime(mut out, link)
+    push_cstr_linked(mut out, "@.fail_head", "blood failure: ", link, Option.None)
     push_rt_global_def(mut out, mode, target, link, "@__blood_argc", "0")
     push_rt_global_def(mut out, mode, target, link, "@__blood_argv", "null")
     push_rt_global_def(mut out, mode, target, link, "@__blood_buffer_copies", "0")

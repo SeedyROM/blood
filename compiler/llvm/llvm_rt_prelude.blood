@@ -1,4 +1,4 @@
-/// Fixed LLVM IR runtime globals, format strings, failure trace, and blame runtime.
+/// Fixed LLVM IR runtime globals, format strings, failure exit, and blame runtime.
 namespace compiler;
 
 pub const STEPS_LEFT_GLOBAL: str = "__blood_steps_left";
@@ -100,10 +100,6 @@ pub fn push_arena_globals(mut out: str, mode: RtMode, target: LlvmTarget, link: 
 pub fn push_step_global(mut out: str, mode: RtMode, target: LlvmTarget, link: str) {
     push_rt_global_def(mut out, mode, target, link, "@$STEPS_LEFT_GLOBAL", "-1")
     out.push("\n")
-}
-
-pub fn push_fail_runtime(mut out: str, link: str) {
-    push_cstr_linked(mut out, "@.fail_head", "blood failure: ", link, Option.None)
 }
 
 /// Whether `out` already contains a top-level `declare` or `define` line for `sym` (ignoring calls).
@@ -626,6 +622,6 @@ pub fn push_bounds_trap_handler_for(mut out: str, link: str, library: bool, targ
     push_trap_body(mut out, link, mode, target, TrapBodyKind.Bounds { code: trap_code_1based(BirTrapKind.BoundsCheck) })
 }
 
-pub fn push_fail_report(mut out: str, link: str) {
+priv fn push_fail_report(mut out: str, link: str) {
     out.push("define ${link}void @__blood_fail_report() cold noreturn noinline #0 {\nentry:\n%nl = call i32 (ptr, ...) @printf(ptr nonnull @.str_nl)\n%fl = call i32 @fflush(ptr null)\ncall void @_exit(i32 1)\nunreachable\n}\n\n")
 }

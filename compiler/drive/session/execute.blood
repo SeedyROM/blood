@@ -1171,6 +1171,7 @@ priv fn qv2_run_in_resident_body(raw_inv: CliInvocation, root: str, mut lib: Que
     let fallback = blood.drive_core.QueryFallback.NoFallback
     let staged_edit = false
     let pre_edit_pin = blood.query.CacheStamp.of(owner)
+    let fallback_bodies = blood.ingest.StageBodies.Skim
     if checkout is .Some(ix) {
         match checkout_edit_with_disk_scoped(
             mut disk, root, mut owner, cmd, request, ix, capture.omitted, capture.delta,
@@ -1196,7 +1197,9 @@ priv fn qv2_run_in_resident_body(raw_inv: CliInvocation, root: str, mut lib: Que
                     )
                     return out
                 }
+                fallback_bodies = qv2_fallback_bodies(faults.view_of())
             }
+            .FallbackParseFault => { fallback_bodies = .Full }
             .Fallback => ()
         }
     }
@@ -1239,7 +1242,8 @@ priv fn qv2_run_in_resident_body(raw_inv: CliInvocation, root: str, mut lib: Que
         let full_span = blood.drive_core.start_span(mut prof, .FallbackFullStage)
         sites = ImportSites {}
         let options = CheckoutImport {
-            workers, rule, retry: qv2_check_retry(disk, root, cmd, policy), errors: inv.errors, format: inv.format
+            workers, rule, retry: qv2_check_retry(disk, root, cmd, policy), errors: inv.errors,
+            format: inv.format, bodies: fallback_bodies,
         }
         let result = try { qv2_import_checkout(mut owner, lib, mut program, mut capture, mut decls, mut sites, options, mut prof)? }
         catch { fault => {

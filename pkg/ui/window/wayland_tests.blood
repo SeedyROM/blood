@@ -55,3 +55,366 @@ test "Wayland uses the advertised role for panels and HUDs and keeps standard wi
         normal.close()
     }
 }
+
+priv fn wl_probe_run(argv: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(argv[0u64])
+    for i in 1..argv.len() { std.sys.arg(mut cmd, argv[i]) }
+    std.sys.Process.run_status(cmd)?
+}
+
+priv fn wl_probe_flags(what: str) -> Option<Vec<str>> needs { std.sys.Process } fails { std.sys.IoError } {
+    let out = wl_probe_run(["pkg-config", what.clone(), "freetype2", "harfbuzz", "fontconfig", "wayland-client", "xkbcommon", "xcb"])?
+    if !(out.status is std.sys.Exit.Code { code: 0 }) { return .None }
+    let flags = std.text.split_whitespace(out.stdout)
+    let xr = wl_probe_run(["pkg-config", what.clone(), "xcb-randr"])?
+    if xr.status is std.sys.Exit.Code { code: 0 } {
+        for f in std.text.split_whitespace(xr.stdout) { flags.push(f.clone()) }
+    }
+    .Some(flags)
+}
+
+priv fn run_wl_shell_probe(probe: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let .Some(cflags) = wl_probe_flags("--cflags")? else { return true }
+    let .Some(libs) = wl_probe_flags("--libs")? else { return true }
+    let td = std.r#test.TempDir.with_prefix("ui_wl_layer")?
+    defer std.r#test.TempDir.close_quiet(move td)
+    let cpath: str = td.join("probe.c")?
+    let bpath: str = td.join("probe.bin")?
+    std.sys.write_text(cpath, "${probe}\nuint32_t ui_gpu_max_dim(const UiGpu *) { return UI_MAX_IMAGE_DIM; }\n")?
+    let argv: Vec<str> = ["clang-23", "-std=c23", "-Wall", "-Wextra", "-Wshadow", "-Werror", "-pthread", "-I."]
+    for f in cflags { argv.push(f.clone()) }
+    for a in [cpath, "pkg/ui/linux/protocols_linux.c", "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections"] {
+        argv.push(a.clone())
+    }
+    for f in libs { argv.push(f.clone()) }
+    for a in ["-lm", "-o", bpath.clone()] { argv.push(a.clone()) }
+    let built = wl_probe_run(argv)?
+    if !(built.status is std.sys.Exit.Code { code: 0 }) { return false }
+    let ran = wl_probe_run([bpath])?
+    ran.status is std.sys.Exit.Code { code: 0 }
+}
+
+test "Wayland layer-shell remap destroys pinned v2+ surfaces, recovers from layer_closed, and reports panel key focus" {
+    if std.os.target_os() != 0u8 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let probe = r##"#include "pkg/ui/linux/shell_linux.c"
+#include <assert.h>
+#include <sys/socket.h>
+
+#define STALE_SERIAL 777u
+
+static int dummy_gpu;
+static int retired_calls;
+UiGpu *ui_gpu_create(const UiSurface *, uint32_t, uint32_t, float) { return (UiGpu *)&dummy_gpu; }
+void ui_gpu_resize(UiGpu *, uint32_t, uint32_t, float) {}
+void ui_gpu_retire_swapchain(UiGpu *) { retired_calls++; }
+
+typedef struct {
+    int fd;
+    uint32_t layer_ver;
+    _Atomic int close_on_commit;
+    _Atomic int send_close_on_sync;
+    _Atomic uint32_t created;
+    _Atomic uint32_t destroyed;
+    _Atomic uint32_t set_layer_calls;
+    _Atomic uint32_t last_layer;
+    _Atomic uint32_t last_output;
+    _Atomic uint32_t output_id;
+    _Atomic uint32_t empty_input_regions;
+    _Atomic uint32_t acks;
+} LayerPeer;
+
+static void send_ev(int fd, uint32_t id, uint16_t op, const uint32_t *args, uint32_t n) {
+    uint32_t msg[16] = { id, (((2u + n) * 4u) << 16) | op };
+    assert(n <= 14u);
+    if (n) memcpy(msg + 2, args, n * 4u);
+    assert(write(fd, msg, (2u + n) * 4u) == (ssize_t)((2u + n) * 4u));
+}
+
+static void send_global(int fd, uint32_t reg, uint32_t name, const char *iface, uint32_t ver) {
+    uint32_t args[14] = { name, (uint32_t)strlen(iface) + 1u };
+    assert(args[1] <= 44u);
+    memcpy(args + 2, iface, args[1]);
+    uint32_t end = 2u + (args[1] + 3u) / 4u;
+    args[end] = ver;
+    send_ev(fd, reg, 0u, args, end + 1u);
+}
+
+static void *layer_compositor(void *arg) {
+    LayerPeer *p = arg;
+    uint32_t reg = 0, comp = 0, lsh = 0, surf = 0, lsurf = 0, old_lsurf = 0;
+    uint32_t region = 0, serial = 0;
+    bool need_cfg = false;
+    uint32_t head[2], a[64];
+    while (recv(p->fd, head, sizeof(head), MSG_WAITALL) == (ssize_t)sizeof(head)) {
+        assert((head[1] >> 16) >= 8u);
+        uint32_t id = head[0], op = head[1] & 0xffffu, size = (head[1] >> 16) - 8u;
+        assert(size <= sizeof(a) && size % 4u == 0u);
+        memset(a, 0, sizeof(a));
+        assert(size == 0u || recv(p->fd, a, size, MSG_WAITALL) == (ssize_t)size);
+        assert(id != 0u && id != old_lsurf);
+        if (id == 1u && op == WL_DISPLAY_SYNC) {
+            if (lsurf && atomic_exchange(&p->send_close_on_sync, 0)) {
+                send_ev(p->fd, lsurf, 1u, NULL, 0u); // zwlr_layer_surface_v1.closed
+            }
+            send_ev(p->fd, a[0], 0u, (uint32_t[]){ 0 }, 1u);
+        } else if (id == 1u && op == WL_DISPLAY_GET_REGISTRY) {
+            reg = a[0];
+            send_global(p->fd, reg, 1u, "wl_compositor", 4u);
+            send_global(p->fd, reg, 2u, "zwlr_layer_shell_v1", p->layer_ver);
+            send_global(p->fd, reg, 3u, "wl_output", 2u);
+        } else if (id == reg && op == WL_REGISTRY_BIND) {
+            uint32_t nid = a[size / 4u - 1u];
+            if (a[0] == 1u) comp = nid;
+            else if (a[0] == 2u) lsh = nid;
+            else if (a[0] == 3u) atomic_store(&p->output_id, nid);
+        } else if (id == comp && op == WL_COMPOSITOR_CREATE_SURFACE) {
+            surf = a[0];
+        } else if (id == comp && op == WL_COMPOSITOR_CREATE_REGION) {
+            region = a[0];
+        } else if (id == surf && op == WL_SURFACE_SET_INPUT_REGION) {
+            assert(a[0] == region && region != 0u);
+            atomic_fetch_add(&p->empty_input_regions, 1u);
+        } else if (id == lsh && op == ZWLR_LAYER_SHELL_V1_GET_LAYER_SURFACE) {
+            assert(lsurf == 0u);
+            lsurf = a[0];
+            atomic_store(&p->last_output, a[2]);
+            atomic_fetch_add(&p->created, 1u);
+            need_cfg = true;
+        } else if (id == lsurf && op == ZWLR_LAYER_SURFACE_V1_SET_LAYER) {
+            atomic_store(&p->last_layer, a[0]);
+            atomic_fetch_add(&p->set_layer_calls, 1u);
+        } else if (id == lsurf && op == ZWLR_LAYER_SURFACE_V1_ACK_CONFIGURE) {
+            assert(a[0] == serial);
+            atomic_fetch_add(&p->acks, 1u);
+        } else if (id == lsurf && op == ZWLR_LAYER_SURFACE_V1_DESTROY) {
+            old_lsurf = lsurf;
+            lsurf = 0;
+            need_cfg = false;
+            atomic_fetch_add(&p->destroyed, 1u);
+        } else if (id == surf && op == WL_SURFACE_ATTACH) {
+            // Layer surface must be destroyed before the null attach; stale configure is ignored.
+            assert(a[0] == 0u && lsurf == 0u);
+            if (old_lsurf) send_ev(p->fd, old_lsurf, 0u, (uint32_t[]){ STALE_SERIAL, 320u, 80u }, 3u);
+        } else if (id == surf && op == WL_SURFACE_COMMIT && need_cfg) {
+            need_cfg = false;
+            if (atomic_load(&p->close_on_commit)) {
+                send_ev(p->fd, lsurf, 1u, NULL, 0u);
+            } else {
+                send_ev(p->fd, lsurf, 0u, (uint32_t[]){ ++serial, 320u, 80u }, 3u);
+            }
+        }
+    }
+    return NULL;
+}
+
+static void start_peer(LayerPeer *p, pthread_t *th, uint32_t ver, int close_on_commit) {
+    int sv[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    memset(p, 0, sizeof(*p));
+    p->fd = sv[1];
+    p->layer_ver = ver;
+    atomic_store(&p->close_on_commit, close_on_commit);
+    char buf[16];
+    snprintf(buf, sizeof(buf), "%d", sv[0]);
+    assert(setenv("WAYLAND_SOCKET", buf, 1) == 0);
+    assert(pthread_create(th, NULL, layer_compositor, p) == 0);
+}
+
+static uint32_t drain_count(LinuxShell *s, uint32_t *quit_out) {
+    uint32_t hidden = 0u, quit = 0u;
+    pthread_mutex_lock(&s->mu);
+    while (s->head != s->tail) {
+        HostEvent ev = s->inbox[s->head];
+        if (ev.kind == UI_EV_HIDDEN) {
+            assert(ev.mods == 0u && ev.a == 0);
+            hidden++;
+        } else if (ev.kind == EV_QUIT) {
+            quit++;
+        }
+        s->head = (s->head + 1u) % INBOX_CAP;
+    }
+    if (s->quit_pending) { quit++; s->quit_pending = false; }
+    pthread_mutex_unlock(&s->mu);
+    if (quit_out) *quit_out = quit;
+    return hidden;
+}
+
+int main(void) {
+    // 1. layer_closed during initial open (!s->gpu) still fails open_wayland.
+    {
+        LayerPeer p; pthread_t th;
+        start_peer(&p, &th, 4u, 1);
+        LinuxShell s = { .w_pt = 320u, .h_pt = 80u, .is_panel = true, .title = "Hud", .wake_fds = { -1, -1 } };
+        pthread_mutex_init(&s.mu, NULL);
+        ui_shell_core_init(&s.core, true);
+        assert(!open_wayland(&s));
+        assert(!s.dead);
+        pthread_join(th, NULL);
+        close(p.fd);
+        pthread_mutex_destroy(&s.mu);
+    }
+
+    // 2. v1 layer-shell never sends ZWLR_LAYER_SURFACE_V1_SET_LAYER.
+    {
+        LayerPeer p; pthread_t th;
+        start_peer(&p, &th, 1u, 0);
+        LinuxShell s = { .w_pt = 320u, .h_pt = 80u, .is_panel = true, .title = "Hud", .wake_fds = { -1, -1 } };
+        pthread_mutex_init(&s.mu, NULL);
+        ui_shell_core_init(&s.core, true);
+        assert(open_wayland(&s));
+        assert(atomic_load(&p.created) == 1u && atomic_load(&p.set_layer_calls) == 0u);
+        teardown_wayland(&s);
+        pthread_join(th, NULL);
+        close(p.fd);
+        pthread_mutex_destroy(&s.mu);
+    }
+
+    // 3. v4 pinned layer: set_layer sent, hide destroys surface and clears focus, show recreates
+    //    with pinned output + empty input region, layer_closed retires swapchain and emits
+    //    UI_EV_HIDDEN (not EV_QUIT), and a failed remap stays silent and recovers later.
+    {
+        LayerPeer p; pthread_t th;
+        start_peer(&p, &th, 4u, 0);
+        static LinuxShell s;
+        memset(&s, 0, sizeof(s));
+        s.w_pt = 320u; s.h_pt = 80u; s.is_panel = true; s.ignores_mouse = true;
+        memcpy(s.title, "Hud", 4);
+        s.wake_fds[0] = -1; s.wake_fds[1] = -1;
+        pthread_mutex_init(&s.mu, NULL);
+        ui_shell_core_init(&s.core, true);
+        assert(open_wayland(&s));
+        s.gpu = (UiGpu *)&dummy_gpu;
+        WaylandRegistry *reg = wayland_registry(&s);
+        assert(reg && reg->manager && reg->surface);
+        assert(atomic_load(&p.set_layer_calls) == 1u);
+        assert(atomic_load(&p.empty_input_regions) == 1u);
+
+        uint64_t h = ui_host_table_alloc(&g_shells, &s);
+        assert(h != 0uLL);
+        assert(blood_linux_layer_active(h) == 1uLL);
+        assert(blood_ui_panel_has_key_focus(h) == 0uLL);
+        s.focused = true;
+        assert(blood_ui_panel_has_key_focus(h) == 1uLL);
+        s.is_panel = false;
+        assert(blood_ui_panel_has_key_focus(h) == 0uLL);
+        s.is_panel = true;
+
+        // Pin to output 0 and set OVERLAY layer before hiding.
+        reg->request.output = 0u;
+        reg->request.layer = ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY;
+        assert(blood_linux_set_visible(h, 0uLL) == 1uLL && !s.configured && !s.dead);
+        assert(reg->surface == NULL && !s.focused);
+        assert(blood_ui_panel_has_key_focus(h) == 0uLL);
+        assert(wl_display_roundtrip(s.wl_dpy) >= 0 && !s.dead);
+        assert(atomic_load(&p.destroyed) == 1u);
+
+        // Show recreates pinned surface, replays set_layer + empty input region, starts unfocused.
+        assert(blood_linux_set_visible(h, 1uLL) == 1uLL && s.configured && reg->surface && !s.dead);
+        assert(blood_ui_panel_has_key_focus(h) == 0uLL);
+        assert(atomic_load(&p.created) == 2u);
+        assert(atomic_load(&p.last_output) == atomic_load(&p.output_id) && atomic_load(&p.output_id) != 0u);
+        assert(atomic_load(&p.set_layer_calls) == 2u);
+        assert(atomic_load(&p.last_layer) == ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY);
+        assert(atomic_load(&p.empty_input_regions) == 2u);
+
+        // Compositor-initiated layer_closed while mapped retires an in-flight frame, keeps shell
+        // alive, hides, clears focus, and emits UI_EV_HIDDEN without EV_QUIT.
+        uint32_t quits = 0u;
+        (void)drain_count(&s, &quits);
+        retired_calls = 0;
+        wayland_request_frame(&s);
+        assert(s.frame_cb != NULL);
+        s.focused = true;
+        atomic_store(&p.send_close_on_sync, 1);
+        assert(wl_display_roundtrip(s.wl_dpy) >= 0);
+        assert(!s.dead && !s.configured && reg->surface == NULL && reg->closed);
+        assert(!ui_shell_core_is_visible(&s.core) && !s.focused);
+        assert(retired_calls == 1 && s.frame_cb == NULL);
+        assert(blood_linux_layer_active(h) == 1uLL);
+        assert(drain_count(&s, &quits) == 1u && quits == 0u);
+
+        // A remap closed before configure returns 0 and emits no spurious UI_EV_HIDDEN or EV_QUIT.
+        atomic_store(&p.close_on_commit, 1);
+        assert(blood_linux_set_visible(h, 1uLL) == 0uLL);
+        assert(!s.dead && !s.configured && reg->surface == NULL && !ui_shell_core_is_visible(&s.core));
+        assert(drain_count(&s, &quits) == 0u && quits == 0u);
+
+        // Next show recovers cleanly by recreating the layer surface.
+        atomic_store(&p.close_on_commit, 0);
+        assert(blood_linux_set_visible(h, 1uLL) == 1uLL && s.configured && reg->surface && !s.dead);
+        assert(atomic_load(&p.created) == 4u && atomic_load(&p.empty_input_regions) == 4u);
+
+        (void)ui_host_table_release(&g_shells, h, NULL);
+        teardown_wayland(&s);
+        pthread_join(th, NULL);
+        close(p.fd);
+        pthread_mutex_destroy(&s.mu);
+    }
+    return 0;
+}
+"##
+        assert run_wl_shell_probe(probe)?
+    }
+}
+
+test "blood_linux_wake_ui wakes 0-window blood_ui_wait and survives protocol-only and non-blocking polls" {
+    if std.os.target_os() != 0u8 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let probe = r##"#include "pkg/ui/linux/shell_linux.c"
+#include <assert.h>
+#include <time.h>
+
+static void *delayed_wake(void *arg) {
+    (void)arg;
+    struct timespec ts = { .tv_sec = 0, .tv_nsec = 20 * 1000 * 1000 };
+    nanosleep(&ts, NULL);
+    blood_linux_wake_ui();
+    return NULL;
+}
+
+int main(void) {
+    // 1. Pre-wait wake is not lost on 0-window blood_ui_wait.
+    blood_linux_wake_ui();
+    uint64_t t0 = mono_ns();
+    blood_ui_wait(2000uLL);
+    assert(mono_ns() - t0 < 1000000000uLL);
+
+    // 2. Cross-thread wake interrupts a blocked 0-window blood_ui_wait.
+    pthread_t th;
+    t0 = mono_ns();
+    assert(pthread_create(&th, NULL, delayed_wake, NULL) == 0);
+    blood_ui_wait(2000uLL);
+    uint64_t dt = mono_ns() - t0;
+    assert(pthread_join(th, NULL) == 0);
+    assert(dt < 1000000000uLL);
+
+    // 3. Neither a host == 0 protocol-only wait nor a timeout == 0 poll consumes the global wake.
+    static LinuxShell s = { .kind = UI_SURFACE_WAYLAND, .w_pt = 64u, .h_pt = 64u, .wake_fds = { -1, -1 } };
+    assert(pthread_mutex_init(&s.mu, NULL) == 0);
+    assert(pipe(s.wake_fds) == 0);
+    for (int i = 0; i < 2; i++) {
+        int fl = fcntl(s.wake_fds[i], F_GETFL, 0);
+        assert(fl >= 0 && fcntl(s.wake_fds[i], F_SETFL, fl | O_NONBLOCK) == 0);
+    }
+    ui_shell_core_init(&s.core, true);
+    uint64_t h = ui_host_table_alloc(&g_shells, &s);
+    assert(h != 0uLL);
+
+    blood_linux_wake_ui();
+    (void)ui_linux_poll_fds(&s, 0uLL, NULL, 0);
+    (void)ui_linux_poll_fds(&s, h, NULL, 0);
+    t0 = mono_ns();
+    int ready = ui_linux_poll_fds(&s, h, NULL, 2000);
+    assert(ready > 0 && mono_ns() - t0 < 1000000000uLL);
+
+    (void)ui_host_table_release(&g_shells, h, NULL);
+    close(s.wake_fds[0]);
+    close(s.wake_fds[1]);
+    pthread_mutex_destroy(&s.mu);
+    return 0;
+}
+"##
+        assert run_wl_shell_probe(probe)?
+    }
+}

@@ -1219,8 +1219,8 @@ static void reset_fd_watches(uint64_t host) {
 }
 
 // Process-global wake eventfd for blood_linux_wake_ui(): polled by 0-window blood_ui_wait and
-// by real (host != 0) polls, and intentionally skipped during host == 0 Wayland protocol-only
-// waits (such as wayland_frame_ready) so an external wake is never consumed mid-present.
+// by blocking (host != 0 && timeout > 0) polls, and skipped during host == 0 protocol-only waits
+// and non-blocking (timeout == 0) polls so an external wake is not consumed before a real wait.
 static pthread_once_t g_global_wake_once = PTHREAD_ONCE_INIT;
 static int            g_global_wake_fd = -1;
 static UiShellWake    g_global_wake = UI_SHELL_WAKE_INIT;
@@ -1256,15 +1256,6 @@ UI_LINUX_INTERNAL int ui_linux_poll_fds(LinuxShell *s, uint64_t host, struct pol
     fds[0] = display ? *display : (struct pollfd){ .fd = -1 };
     fds[1] = (struct pollfd){ .fd = s->wake_fds[0], .events = POLLIN };
     nfds_t n = 2;
-    nfds_t g_idx = 0;
-    if (host) {
-        int gw = global_wake_fd();
-        if (gw >= 0) {
-            g_idx = n;
-            fds[n++] = (struct pollfd){ .fd = gw, .events = POLLIN };
-        }
-    }
-    nfds_t watch_start = n;
     if (host) {
         pthread_mutex_lock(&g_fd_mu);
         for (uint32_t i = 0; i < UI_FD_WATCH_CAP; i++) {
@@ -1272,20 +1263,29 @@ UI_LINUX_INTERNAL int ui_linux_poll_fds(LinuxShell *s, uint64_t host, struct pol
             if (w->host != host) continue;
             if (w->pending_ns) timeout = 0;
             if (!w->armed) continue;
-            handles[n - watch_start] = w->handle;
+            handles[n - 2] = w->handle;
             fds[n++] = (struct pollfd){ .fd = w->fd, .events = POLLIN };
         }
         s->fd_waiting = timeout > 0;
         pthread_mutex_unlock(&g_fd_mu);
+    }
+    nfds_t watch_end = n;
+    nfds_t g_idx = 0;
+    if (host && timeout > 0) {
+        int gw = global_wake_fd();
+        if (gw >= 0) {
+            g_idx = n;
+            fds[n++] = (struct pollfd){ .fd = gw, .events = POLLIN };
+        }
     }
 
     int ready = poll(fds, n, timeout);
     if (host) {
         pthread_mutex_lock(&g_fd_mu);
         s->fd_waiting = false;
-        for (nfds_t i = watch_start; ready > 0 && i < n; i++) {
+        for (nfds_t i = 2; ready > 0 && i < watch_end; i++) {
             if (!(fds[i].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) continue;
-            LinuxFdWatch *w = fd_watch_locked(handles[i - watch_start]);
+            LinuxFdWatch *w = fd_watch_locked(handles[i - 2]);
             if (!w || !w->armed) continue;
             w->armed = false;
             if (w->kind) w->pending_ns = mono_ns();
@@ -2153,21 +2153,22 @@ static bool visit_wake_shell(void *ptr, void *ctx) {
 
 void blood_linux_wake_ui(void) {
     int fd = global_wake_fd();
-    if (fd >= 0 && ui_shell_wake_claim(&g_global_wake)) {
-        uint64_t one = 1u;
-        for (;;) {
-            ssize_t wr = write(fd, &one, sizeof(one));
-            if (wr == (ssize_t)sizeof(one)) break;
-            if (wr < 0 && errno == EINTR) continue;
-            if (!(wr < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))) {
-                ui_shell_wake_cancel(&g_global_wake);
-            }
-            break;
-        }
+    if (fd < 0) {
+        (void)ui_host_table_for_each(&g_shells, visit_wake_shell, NULL);
+        return;
     }
-    (void)ui_host_table_for_each(&g_shells, visit_wake_shell, NULL);
+    if (!ui_shell_wake_claim(&g_global_wake)) return;
+    uint64_t one = 1u;
+    for (;;) {
+        ssize_t wr = write(fd, &one, sizeof(one));
+        if (wr == (ssize_t)sizeof(one)) return;
+        if (wr < 0 && errno == EINTR) continue;
+        if (!(wr < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))) {
+            ui_shell_wake_cancel(&g_global_wake);
+        }
+        return;
+    }
 }
-
 
 uint64_t blood_ui_capabilities(void) {
 #if !UI_LINUX_HAS_WGPU

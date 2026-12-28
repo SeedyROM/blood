@@ -11,9 +11,9 @@ namespace ui.app
 priv enum HostVisibility {
     Hidden
     Visible
-    /// Set after a macOS or Linux single-window `EV_QUIT` (`mods == 0`) under `ClosePolicy.Ask` or
-    /// `Shell.on_close`: macOS `windowShouldClose:` (and Linux toplevel close) leaves it visible
-    /// while macOS `windowWillClose:` and Wayland `layer_closed` hide it; next diff reconciles both.
+    /// Set after a macOS single-window `EV_QUIT` (`mods == 0`) under `ClosePolicy.Ask` or
+    /// `Shell.on_close`: `windowShouldClose:` leaves it visible while the `windowWillClose:`
+    /// fallback orders it out; next diff reconciles both.
     Unknown
 }
 
@@ -318,12 +318,19 @@ priv fn diff_window_props<WinId, Msg>(
     // Show after updating privacy/level/geometry, and always invalidate so Wayland/Windows receive
     // a fresh buffer after showing (and macOS repaints + restarts a paused display link).
     if new_vis && !(lw.host_vis is .Visible) && !lw.pending_reveal && !lw.hidden_by_user {
-        lw.session.invalidate()
         if on_macos && !headless {
+            lw.session.invalidate()
             lw.pending_reveal = true
         } else {
-            lw.sh.set_visible(true)
-            lw.host_vis = .Visible
+            let h = lw.sh.host_handle()
+            if h == 0u64 || headless || ui.WindowHost.set_visible(h, 1u64) == 1u64 {
+                lw.session.invalidate()
+                lw.host_vis = .Visible
+            } else if !kind_visible(lw.spec.kind) {
+                // Native headless hosts return 0 from set_visible; invalidate once on false -> true
+                // without spinning when a Wayland remap fails while the window stays declared visible.
+                lw.session.invalidate()
+            }
         }
     }
     lw.spec = spec
@@ -1887,12 +1894,17 @@ priv fn advance_route<WinId: std.Copy + std.Eq, Msg: std.Clone>(mut r: ui.app.Ru
         }
         // Match polled event by monotonic window sequence id (safe across removals mid-batch).
         let .Some(ix) = find_live_seq(r, seq) else { continue }
+        if ev.kind == ui.EV_HIDDEN {
+            r.live[ix].pending_reveal = false
+            r.live[ix].host_vis = .Hidden
+            continue
+        }
         if ev.kind == ui.engine.EV_QUIT {
             let wid = r.live[ix].id
             let slot_seq = r.live[ix].seq
             let close_idx = live_close_msg_idx(r, ix)
             if close_idx is .Some(midx) {
-                if (std.os.target_os() == OS_MACOS || std.os.target_os() == OS_LINUX) && !r.headless {
+                if std.os.target_os() == OS_MACOS && !r.headless {
                     r.live[ix].pending_reveal = false
                     r.live[ix].host_vis = .Unknown
                 }
@@ -1920,10 +1932,9 @@ priv fn advance_route<WinId: std.Copy + std.Eq, Msg: std.Clone>(mut r: ui.app.Ru
                     r.live[ix].host_vis = .Hidden
                 }
                 .Ask => {
-                    if (std.os.target_os() == OS_MACOS || std.os.target_os() == OS_LINUX) && !r.headless {
-                        // Single-window EV_QUIT may leave the window visible (windowShouldClose:,
-                        // toplevel close) or already hidden (windowWillClose:, Wayland layer_closed);
-                        // next diff reconciles both.
+                    if std.os.target_os() == OS_MACOS && !r.headless {
+                        // Single-window EV_QUIT comes from windowShouldClose: (still visible) or
+                        // the windowWillClose: fallback (ordered out); next diff reconciles both.
                         r.live[ix].host_vis = .Unknown
                         r.live[ix].pending_reveal = false
                     }

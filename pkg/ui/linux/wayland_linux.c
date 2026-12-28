@@ -1177,6 +1177,7 @@ static void layer_closed(void *data, struct zwlr_layer_surface_v1 *surface) {
     LinuxShell *s = data;
     WaylandRegistry *reg = wayland_registry(s);
     if (!reg) return;
+    bool was_configured = s->configured;
     reg->closed = true;
     destroy_layer(reg);
     s->configured = false;
@@ -1195,9 +1196,9 @@ static void layer_closed(void *data, struct zwlr_layer_surface_v1 *surface) {
     }
     bool was_visible = ui_shell_core_is_visible(&s->core);
     ui_shell_core_set_visible(&s->core, false);
-    if (was_visible) {
-        // Notify the app/Runner so its tracked visibility (host_vis) does not stay .Visible.
-        ui_linux_push(s, (HostEvent){ .kind = EV_QUIT, .t_ns = mono_ns() });
+    if (was_visible && was_configured) {
+        // Notify the app/Runner without treating an output close as a user-initiated EV_QUIT.
+        ui_linux_push(s, (HostEvent){ .kind = UI_EV_HIDDEN, .t_ns = mono_ns() });
         ui_linux_wake(s);
     }
 }
@@ -1621,6 +1622,10 @@ UI_LINUX_INTERNAL uint64_t wayland_set_visible(LinuxShell *s) {
         if (s->dead) return 0;
         wayland_drop_frame(s);
         if (s->ptr_inside) pointer_left(s);
+        if (s->focused && ((reg && reg->surface) || s->xdg_top)) {
+            reset_keyboard_state(s);
+            set_focus(s, false);
+        }
         // Unmapping resets the role object and voids any configure still on its way: acking one
         // would be a fatal error, so drop the object it is addressed to. Showing makes a new one.
         destroy_layer(reg);

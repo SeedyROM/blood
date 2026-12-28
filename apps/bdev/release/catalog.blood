@@ -1,0 +1,367 @@
+/// Typed release targets, compiler/tag versions, and `.github/release/tools.json` decoding shared
+/// by `bdev` release commands. Secret-holding workflows under `.github/release/` stay standalone
+/// by design (see `.github/release/lib.sh`); this module mirrors and validates their schema for
+/// in-repo Blood callers without duplicating the published tool list.
+namespace bdev
+
+priv const COMPILER_VERSION_NAMES: [str; 3] = [
+    "BLOOD_VERSION_MAJOR",
+    "BLOOD_VERSION_MINOR",
+    "BLOOD_VERSION_PATCH",
+]
+
+/// Homebrew's strict ceiling on formula descriptions (matches `.github/release/plan.sh`).
+priv const TOOL_SUMMARY_MAX_CHARS: u64 = 80u64
+
+/// A release target the release tooling knows how to name and check.
+@derive(std.Eq, std.Show, std.Json, Copy)
+pub enum ReleaseTarget {
+    MacosArm64
+    MacosX64
+    LinuxX86_64
+    LinuxX86_64Baseline
+    LinuxArm64
+    WindowsX86_64
+    WindowsArm64
+}
+
+priv const RELEASE_TARGETS: [ReleaseTarget; 7] = [
+    ReleaseTarget.MacosArm64,
+    ReleaseTarget.MacosX64,
+    ReleaseTarget.LinuxX86_64,
+    ReleaseTarget.LinuxX86_64Baseline,
+    ReleaseTarget.LinuxArm64,
+    ReleaseTarget.WindowsX86_64,
+    ReleaseTarget.WindowsArm64,
+]
+
+/// The target's stable spelling, which is also what a file name carries.
+pub fn ReleaseTarget.label(target: ReleaseTarget) -> str {
+    match target {
+        ReleaseTarget.MacosArm64 => "macos-arm64",
+        ReleaseTarget.MacosX64 => "macos-x64",
+        ReleaseTarget.LinuxX86_64 => "linux-x86_64",
+        ReleaseTarget.LinuxX86_64Baseline => "linux-x86_64-baseline",
+        ReleaseTarget.LinuxArm64 => "linux-arm64",
+        ReleaseTarget.WindowsX86_64 => "windows-x86_64",
+        ReleaseTarget.WindowsArm64 => "windows-arm64",
+    }
+}
+
+/// The canonical target spelling used in `.github/release/tools.json`.
+priv fn release_target_registry_label(target: ReleaseTarget) -> str {
+    match target {
+        ReleaseTarget.MacosArm64 => "macos-arm64",
+        ReleaseTarget.MacosX64 => "macos-x64",
+        ReleaseTarget.LinuxX86_64 => "linux-x64",
+        ReleaseTarget.LinuxX86_64Baseline => "linux-x64-baseline",
+        ReleaseTarget.LinuxArm64 => "linux-arm64",
+        ReleaseTarget.WindowsX86_64 => "windows-x64",
+        ReleaseTarget.WindowsArm64 => "windows-arm64",
+    }
+}
+
+/// Parses a canonical `.github/release/tools.json` target label (rejecting aliases).
+priv fn release_target_from_registry(name: str) -> Option<ReleaseTarget> {
+    for target in RELEASE_TARGETS {
+        if release_target_registry_label(target) == name { return .Some(target) }
+    }
+    .None
+}
+
+/// Whether `target` ships a Windows PE binary inside a `.zip` archive.
+priv fn release_target_is_windows(target: ReleaseTarget) -> bool {
+    target is ReleaseTarget.WindowsX86_64 || target is ReleaseTarget.WindowsArm64
+}
+
+/// The target a normalized name names, with every alias the build scripts use.
+pub fn release_target_of(name: str) -> Option<ReleaseTarget> {
+    match name {
+        "macos-arm64" | "darwin-arm64" | "arm64-macos" | "macos-aarch64" | "aarch64-macos" => .Some(ReleaseTarget.MacosArm64),
+        "macos-x64" | "macos-x86_64" | "darwin-x64" | "darwin-x86_64" | "x86_64-macos" | "x64-macos" => .Some(ReleaseTarget.MacosX64),
+        "linux-x86_64" | "linux-x64" | "linux-amd64" | "linux-x86-64" | "x86_64-linux" | "x64-linux" => .Some(ReleaseTarget.LinuxX86_64),
+        "linux-x86_64-baseline" | "linux-x64-baseline" | "linux-amd64-baseline" | "linux-x86-64-baseline" | "x86_64-baseline" => .Some(ReleaseTarget.LinuxX86_64Baseline),
+        "linux-arm64" | "linux-aarch64" | "aarch64-linux" | "arm64-linux" => .Some(ReleaseTarget.LinuxArm64),
+        "windows-x86_64" | "windows-x64" | "windows-amd64" | "windows-x86-64" | "win-x86_64" | "win-x64" | "win64" => .Some(ReleaseTarget.WindowsX86_64),
+        "windows-arm64" | "windows-aarch64" | "win-arm64" => .Some(ReleaseTarget.WindowsArm64),
+        _ => .None,
+    }
+}
+
+/// A canonical final `major.minor.patch` release version (no leading zeros or suffix).
+@derive(std.Eq, std.Show, Copy)
+priv struct ReleaseVersion {
+    major: u64,
+    minor: u64,
+    patch: u64,
+}
+
+/// Formats `v` as `X.Y.Z` (no leading `v`).
+priv fn release_version_text(v: ReleaseVersion) -> str {
+    "${v.major}.${v.minor}.${v.patch}"
+}
+
+/// Strict numeric `a < b` ordering on `major.minor.patch`.
+priv fn release_version_lt(a: ReleaseVersion, b: ReleaseVersion) -> bool {
+    if a.major != b.major { return a.major < b.major }
+    if a.minor != b.minor { return a.minor < b.minor }
+    a.patch < b.patch
+}
+
+/// Parses a canonical final `X.Y.Z` version (no leading zeros or suffix) via
+/// `binfmt.parse_version`.
+priv fn parse_release_version(text: str) -> Option<ReleaseVersion> {
+    let .Some(parts) = binfmt.parse_version(text) else { return .None }
+    if parts.len() != 3u64 { return .None }
+    let v: ReleaseVersion = ReleaseVersion {
+        major: parts[0u64],
+        minor: parts[1u64],
+        patch: parts[2u64],
+    }
+    if release_version_text(v) != text { return .None }
+    .Some(v)
+}
+
+/// Parses a canonical final release tag `vX.Y.Z` (no prerelease/build suffix or leading zeros).
+priv fn parse_release_tag(tag: str) -> Option<ReleaseVersion> {
+    let .Some(ver) = (try std.text.strip_prefix(tag, "v")).ok() else { return .None }
+    parse_release_version(ver)
+}
+
+/// Selects the highest canonical final `vX.Y.Z` tag in `tags_text` (one tag per line) strictly
+/// below `current`, matching `.github/release/compiler-plan.sh` so backports never pick a newer
+/// tag.
+priv fn pick_prev_release_tag(tags_text: str, current: ReleaseVersion) -> Option<str> {
+    let best: Option<ReleaseVersion> = .None
+    for raw in std.text.lines(tags_text) {
+        let candidate: str = std.text.trim(raw)
+        let .Some(ver) = parse_release_tag(candidate) else { continue }
+        if !release_version_lt(ver, current) { continue }
+        let better: bool = match best {
+            .None => true,
+            .Some(prev) => release_version_lt(prev, ver),
+        }
+        if better { best = .Some(ver) }
+    }
+    match best {
+        .Some(v) => .Some("v${release_version_text(v)}"),
+        .None => .None,
+    }
+}
+
+/// Parses `BLOOD_VERSION_MAJOR`, `BLOOD_VERSION_MINOR`, and `BLOOD_VERSION_PATCH` from
+/// `compiler/ir/version.blood`, requiring exactly one `pub const ...: u16 = <0..65535>u16`
+/// declaration for each part.
+priv fn parse_compiler_version(text: str) -> Result<ReleaseVersion, str> {
+    let parts: [Option<u64>; 3] = [.None, .None, .None]
+    for raw in std.text.lines(text) {
+        let tokens: Vec<str> = std.text.split_whitespace(raw)
+        if tokens.len() < 3u64 || tokens[0u64] != "pub" || tokens[1u64] != "const" {
+            continue
+        }
+        let raw_name: str = tokens[2u64]
+        let colon_idx: Option<u64> = std.bytes.find_byte_opt(raw_name, ':')
+        let ident: str = match colon_idx {
+            .Some(idx) => raw_name[0u64..idx].clone(),
+            .None => raw_name.clone(),
+        }
+        let found: Option<u64> = .None
+        for i in 0u64..3u64 {
+            if ident == COMPILER_VERSION_NAMES[i] {
+                found = .Some(i)
+                break
+            }
+        }
+        let .Some(slot) = found else { continue }
+        let name: str = COMPILER_VERSION_NAMES[slot]
+        let exact_name_colon: bool = match colon_idx {
+            .Some(idx) => idx + 1u64 == raw_name.len(),
+            .None => false,
+        }
+        if !exact_name_colon || tokens.len() < 6u64 || tokens[3u64] != "u16" || tokens[4u64] != "=" {
+            return .Err("malformed ${name} declaration")
+        }
+        if tokens.len() > 6u64 && !tokens[6u64].starts_with("//") {
+            return .Err("unexpected trailing token in ${name}")
+        }
+        let val_tok: str = tokens[5u64]
+        if !val_tok.ends_with("u16") {
+            return .Err("${name} must have a u16 suffix ('${val_tok}')")
+        }
+        let digits: str = val_tok[0u64..val_tok.len() - 3u64].clone()
+        let num: u64 = match ci_parse_u64(digits) {
+            .Ok(v) if v <= 65_535u64 => v,
+            .Ok(_) | .Err(_) => return .Err("invalid ${name} value '${val_tok}'"),
+        }
+        if parts[slot] is .Some(_) { return .Err("duplicate ${name} declaration") }
+        parts[slot] = .Some(num)
+    }
+    let vals: [u64; 3] = [0u64, 0u64, 0u64]
+    for i in 0u64..3u64 {
+        let .Some(v) = parts[i] else {
+            return .Err("compiler/ir/version.blood must declare ${COMPILER_VERSION_NAMES[i]}")
+        }
+        vals[i] = v
+    }
+    .Ok(ReleaseVersion { major: vals[0u64], minor: vals[1u64], patch: vals[2u64] })
+}
+
+/// One validated entry from `.github/release/tools.json`.
+@derive(std.Eq, std.Show)
+priv struct ToolSpec {
+    name: str,
+    app: str,
+    summary: str,
+    homepage: str,
+    targets: Vec<ReleaseTarget>,
+    aur_provides: bool,
+    depends: Vec<str>,
+}
+
+/// Matches `.github/release/lib.sh`'s `^[a-z0-9]([a-z0-9-]*[a-z0-9])?$` slug rule.
+priv fn tool_slug_valid(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() == 0u64 || b[0u64] == '-' || b[b.len() - 1u64] == '-' { return false }
+    for c in b {
+        let ok: bool = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn tool_homepage_valid(url: str) -> bool {
+    if !url.starts_with("https://") || url.len() <= 8u64 { return false }
+    let b: [u8] = url
+    for c in b {
+        if c <= 32u8 || c >= 127u8 { return false }
+    }
+    true
+}
+
+priv fn parse_tool_targets(tool: str, val: std.json.Value) -> Result<Vec<ReleaseTarget>, str> {
+    let std.json.Value.List { items } = val else {
+        return .Err("tools.json '${tool}': 'targets' must be an array")
+    }
+    if items.len() == 0u64 { return .Err("tools.json '${tool}': 'targets' must not be empty") }
+    let out: Vec<ReleaseTarget> = Vec.with_capacity(items.len())
+    for i in 0u64..items.len() {
+        let std.json.Value.Str { value } = items.get(i).clone() else {
+            return .Err("tools.json '${tool}': every target must be a string")
+        }
+        let .Some(target) = release_target_from_registry(value) else {
+            return .Err("tools.json '${tool}': unknown or non-canonical target '${value}'")
+        }
+        if out.contains(target) {
+            return .Err("tools.json '${tool}': duplicate target '${value}'")
+        }
+        out.push(target)
+    }
+    .Ok(out)
+}
+
+priv fn parse_tool_depends(tool: str, val: std.json.Value) -> Result<Vec<str>, str> {
+    let std.json.Value.List { items } = val else {
+        return .Err("tools.json '${tool}': 'depends' must be an array")
+    }
+    let out: Vec<str> = Vec.with_capacity(items.len())
+    for i in 0u64..items.len() {
+        let std.json.Value.Str { value } = items.get(i).clone() else {
+            return .Err("tools.json '${tool}': every entry in 'depends' must be a string")
+        }
+        if value == tool { return .Err("tools.json '${tool}': cannot depend on itself") }
+        if out.contains(value) { return .Err("tools.json '${tool}': duplicate dependency '${value}'") }
+        out.push(value)
+    }
+    .Ok(out)
+}
+
+priv fn parse_tool_entry(move name: str, entry: std.json.Value) -> Result<ToolSpec, str> {
+    if !tool_slug_valid(name) { return .Err("tools.json: invalid tool name '${name}'") }
+    let std.json.Value.Object { keys, values } = entry else {
+        return .Err("tools.json '${name}': entry must be an object")
+    }
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    let app: str = name.clone()
+    let summary_opt: Option<str> = .None
+    let homepage_opt: Option<str> = .None
+    let targets_opt: Option<Vec<ReleaseTarget>> = .None
+    let aur_provides: bool = true
+    let depends: Vec<str> = []
+    for i in 0u64..keys.len() {
+        let k: str = keys.get(i).clone()
+        let v: std.json.Value = values.get(i).clone()
+        if !seen.insert(k.clone()) { return .Err("tools.json '${name}': duplicate field '${k}'") }
+        if k == "app" {
+            let std.json.Value.Str { value } = v else {
+                return .Err("tools.json '${name}': 'app' must be a string")
+            }
+            if !tool_slug_valid(value) {
+                return .Err("tools.json '${name}': invalid app directory '${value}'")
+            }
+            app = value
+        } else if k == "summary" {
+            let std.json.Value.Str { value } = v else {
+                return .Err("tools.json '${name}': 'summary' must be a string")
+            }
+            let chars: u64 = std.text.char_count(value)
+            if chars == 0u64 || chars >= TOOL_SUMMARY_MAX_CHARS {
+                return .Err("tools.json '${name}': 'summary' must be 1..79 characters")
+            }
+            summary_opt = .Some(value)
+        } else if k == "homepage" {
+            let std.json.Value.Str { value } = v else {
+                return .Err("tools.json '${name}': 'homepage' must be a string")
+            }
+            if !tool_homepage_valid(value) {
+                return .Err("tools.json '${name}': 'homepage' must be a valid https:// URL")
+            }
+            homepage_opt = .Some(value)
+        } else if k == "targets" {
+            targets_opt = .Some(parse_tool_targets(name, v)?)
+        } else if k == "aur_provides" {
+            let std.json.Value.Bool { value } = v else {
+                return .Err("tools.json '${name}': 'aur_provides' must be a boolean")
+            }
+            aur_provides = value
+        } else if k == "depends" {
+            depends = parse_tool_depends(name, v)?
+        } else {
+            return .Err("tools.json '${name}': unknown field '${k}'")
+        }
+    }
+    let .Some(summary) = summary_opt else { return .Err("tools.json '${name}': missing 'summary'") }
+    let .Some(homepage) = homepage_opt else { return .Err("tools.json '${name}': missing 'homepage'") }
+    let .Some(targets) = targets_opt else { return .Err("tools.json '${name}': missing 'targets'") }
+    .Ok(ToolSpec { name, app, summary, homepage, targets, aur_provides, depends })
+}
+
+/// Strictly decodes and validates `.github/release/tools.json` in file order.
+priv fn parse_tool_catalog(raw: str) -> Result<Vec<ToolSpec>, str> {
+    let doc: std.json.Value = try { std.json.decode<std.json.Value>(raw)? } catch {
+        _ => return .Err("tools.json: invalid JSON"),
+    }
+    let std.json.Value.Object { keys, values } = doc else {
+        return .Err("tools.json: root must be a JSON object")
+    }
+    if keys.len() == 0u64 { return .Err("tools.json: must list at least one tool") }
+    let names: std.BTreeSet<str> = std.BTreeSet.new()
+    let summaries: std.BTreeSet<str> = std.BTreeSet.new()
+    let out: Vec<ToolSpec> = Vec.with_capacity(keys.len())
+    for i in 0u64..keys.len() {
+        let name: str = keys.get(i).clone()
+        if !names.insert(name.clone()) { return .Err("tools.json: duplicate tool '${name}'") }
+        let spec: ToolSpec = parse_tool_entry(move name, values.get(i).clone())?
+        if !summaries.insert(spec.summary.clone()) {
+            return .Err("tools.json '${spec.name}': duplicate summary")
+        }
+        out.push(spec)
+    }
+    for spec in out.view_of() {
+        for dep in spec.depends.view_of() {
+            if !names.contains(dep) {
+                return .Err("tools.json '${spec.name}': unknown dependency '${dep}'")
+            }
+        }
+    }
+    .Ok(out)
+}

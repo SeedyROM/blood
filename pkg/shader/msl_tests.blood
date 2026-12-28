@@ -971,7 +971,7 @@ test "unsuffixed vec constructors reject empty, bool, mixed, and out-of-range ar
     let brr = try render_prog(fprog, bad_res, [vf1(1.0)], 1, 1, mut out)
     assert brr is .Err(e) && e.msg.contains("got f32")
     for (bad, want) in [
-        ("let v: vec2i = vec2(1, 2);", "expected vec2i, got vec2f"),
+        ("let v: vec2i = vec2(1, 2.0);", "expected vec2i, got vec2f"),
         ("let v = bitcast<vec2f>(vec2(params.u, 0x7f800000u));", "non-finite"),
         ("let v = bitcast<vec2f>(vec2(0x7f800000u));", "non-finite"),
         ("let v = bitcast<vec2f>(vec2(0u, 0x7f800000u));", "non-finite"),
@@ -979,4 +979,299 @@ test "unsuffixed vec constructors reject empty, bool, mixed, and out-of-range ar
         let r = try { load_source("vec_bad", "${head}${bad}${tail}")?.msl()? }
         assert r is .Err(e) && e.msg.contains(want)
     }
+}
+
+test "abstract-int vectors stay 4-lane K_A across interp and msl" {
+    assert std.mem.size_of<Val>() == 40
+    assert std.mem.size_of<V>() == 56
+    let src = "const C_AND: vec2u = vec2(3, 0) & vec2u(1u, 0u);\n"
+        .concat("const BIGV = vec2(1, 4294967296);\n")
+        .concat("const CV = vec2(1, 2);\n")
+        .concat("fn shade(uv: vec2f, px: vec2f) -> vec4f {\n")
+        .concat("  const LV = vec2(1, 2);\n")
+        .concat("  let ba: vec2u = vec2(3, 1) & vec2u(1u, 1u);\n")
+        .concat("  let bo: vec2u = vec2(2, 1) | vec2u(1u, 0u);\n")
+        .concat("  let bx: vec2u = vec2(3, 1) ^ vec2u(1u, 1u);\n")
+        .concat("  let c = vec2(1, 0) + vec2i(px);\n")
+        .concat("  let d = vec2(c.x, 1i);\n")
+        .concat("  let cs = c << 1u;\n")
+        .concat("  let cb = bitcast<vec2u>(c);\n")
+        .concat("  let cl = clamp(vec2i(1i, 9i), vec2(0), vec2(7));\n")
+        .concat("  let mn: vec2i = min(vec2(1, 2), vec2(3, 0));\n")
+        .concat("  let mx: vec2u = max(vec2(1, 2), vec2(3, 0));\n")
+        .concat("  let ab: vec2i = abs(vec2(-1, 2));\n")
+        .concat("  let sg: vec2i = sign(vec2(-5, 0));\n")
+        .concat("  let di: i32 = dot(vec2(1, 2), vec2(3, 4));\n")
+        .concat("  let du: u32 = dot(vec2(1, 2), vec2(3, 4));\n")
+        .concat("  let df: f32 = dot(vec2(1, 2), vec2(3, 4));\n")
+        .concat("  let sl = select(vec2(1, 0), vec2(0, 1), uv.x > 0.5);\n")
+        .concat("  let m = 1 << ((vec2(31, 0) / vec2(2, 1)) * 2).x;\n")
+        .concat("  let s1 = 1 << vec2(1, 2).x;\n")
+        .concat("  let s2: u32 = 1 << (vec2(1, 2).x + 1u);\n")
+        .concat("  let s3 = vec2(1, 2).x << 1u;\n")
+        .concat("  let s4: vec2u = vec2(1, 2) << vec2u(1u, 2u);\n")
+        .concat("  const VT: vec2u = vec2u(1u, 2u);\n")
+        .concat("  const VU = vec2u(1u, 2u);\n")
+        .concat("  let s5 = (1 << VT.x) + (1 << VU.x);\n")
+        .concat("  let s6 = 1 << min(vec2(1, 2), vec2u(2u, 3u)).x;\n")
+        .concat("  let s7 = 1 << bitcast<vec2u>(vec2(1, 2)).x;\n")
+        .concat("  let s8 = 1 << vec2u(vec2(2, 4) * 0.5).x;\n")
+        .concat("  let delta = vec2(1, 0);\n")
+        .concat("  let cd = vec2i(px) + delta;\n")
+        .concat("  let vi: vec2i = vec2(1, 2);\n")
+        .concat("  let vu: vec2u = vec2(1, 2147483648);\n")
+        .concat("  let vf: vec2f = vec2(1, 2);\n")
+        .concat("  let uf = uv + vec2(1, 0);\n")
+        .concat("  let af = vec2(1, 2) * 0.5;\n")
+        .concat("  let afi = vec2i(vec2(1, 2) + 0.5);\n")
+        .concat("  let ng: vec2i = -vec2(1, -2);\n")
+        .concat("  let bn: vec2i = ~vec2(0, -1);\n")
+        .concat("  let bc = bitcast<vec2u>(vec3(1, -1, 3).xy);\n")
+        .concat("  let v3: vec3i = vec3(LV, 3);\n")
+        .concat("  let lvf: vec2f = LV + CV;\n")
+        .concat("  let lvu: vec2u = LV;\n")
+        .concat("  let big = (BIGV >> 4).y;\n")
+        .concat("  let eq = all(vec2(1, 2) == vec2(1, 2));\n")
+        .concat("  let ok1 = C_AND.x == 1u && C_AND.y == 0u && ba.x == 1u && ba.y == 1u\n")
+        .concat("    && bo.x == 3u && bo.y == 1u && bx.x == 2u && bx.y == 0u\n")
+        .concat("    && d.x == 1i && d.y == 1i && cs.x == 2i && cb.x == 1u && cb.y == 0u;\n")
+        .concat("  let ok2 = cl.x == 1i && cl.y == 7i && mn.x == 1i && mn.y == 0i\n")
+        .concat("    && mx.x == 3u && mx.y == 2u && ab.x == 1i && ab.y == 2i\n")
+        .concat("    && sg.x == -1i && sg.y == 0i && di == 11i && du == 11u && df == 11.0\n")
+        .concat("    && sl.x == 1i && sl.y == 0i;\n")
+        .concat("  let ok3 = m == 1073741824i && s1 == 2i && s2 == 4u && s3 == 2i\n")
+        .concat("    && s4.x == 2u && s4.y == 8u && s5 == 4i && s6 == 2i\n")
+        .concat("    && s7 == 2i && s8 == 2i && cd.x == 1i && vi.y == 2i\n")
+        .concat("    && vu.y == 2147483648u && vf.y == 2.0 && uf.x == 1.5\n")
+        .concat("    && af.x == 0.5 && af.y == 1.0 && afi.x == 1i && afi.y == 2i;\n")
+        .concat("  let ok4 = ng.x == -1i && ng.y == 2i && bn.x == -1i && bn.y == 0i\n")
+        .concat("    && bc.x == 1u && bc.y == 0xffffffffu && v3.z == 3i\n")
+        .concat("    && lvf.x == 2.0 && lvu.y == 2u && big == 268435456i && eq;\n")
+        .concat("  return vec4f(select(0.0, 1.0, ok1), select(0.0, 1.0, ok2),\n")
+        .concat("    select(0.0, 1.0, ok3), select(0.0, 1.0, ok4));\n}\n")
+    let sh = load_source("abs_int_vec", src)?
+    let out: Vec<u8> = []
+    sh.render_cpu([], 1, 1, 0.0, mut out)?
+    assert out[0] == 255
+    assert out[1] == 255
+    assert out[2] == 255
+    assert out[3] == 255
+    let msl = sh.msl()?
+    assert msl.contains("uint2(3u, 1u) & uint2(1u, 1u)")
+    assert msl.contains(" = 1073741824;")
+    assert msl.contains("as_type<uint2>(int2(1, (-1)))")
+
+    let ret_sh = load_source(
+        "abs_int_ret",
+        "fn shade(uv: vec2f, px: vec2f) -> vec4f { return vec4(1, 0, 0, 1); }\n",
+    )?
+    ret_sh.render_cpu([], 1, 1, 0.0, mut out)?
+    assert out[0] == 255
+    assert out[1] == 0
+    assert out[3] == 255
+    let ret_msl = ret_sh.msl()?
+    assert ret_msl.contains("return float4(1.0f, 0.0f, 0.0f, 1.0f);")
+
+    if std.os.target_os() == 1u8 {
+        provide { std.sys.Host } {
+            let req = msl_require_metal_env(true)
+            let td = std.r#test.TempDir.with_prefix("shader_msl_ka")?
+            defer std.r#test.TempDir.close_quiet(move td)
+            let ok_main = msl_test_compile(td.join("ka.metal")?, td.join("ka.air")?, msl)?
+            if !ok_main && req { assert false }
+            if ok_main {
+                let ok_ret = msl_test_compile(td.join("ret.metal")?, td.join("ret.air")?, ret_msl)?
+                if !ok_ret && req { assert false }
+            }
+        }
+    }
+
+    let head = "struct Params { u: u32, }\nfn shade(uv: vec2f, px: vec2f) -> vec4f {\n  "
+    let tail = "\n  return vec4f(0.0);\n}\n"
+    for (bad, want) in [
+        ("let m = 1 << (vec2(64, 2).x + 0u);", "shift count out of range"),
+        ("let m = 1 << u32(vec2(64, 2).x);", "shift count out of range"),
+        ("let m = 1 << vec2u(64u, 2u).x;", "shift count out of range"),
+        ("const V: vec2u = vec2u(64u, 2u); let m = 1 << V.x;", "shift count out of range"),
+        ("const V = vec2u(64u, 2u); let m = 1 << V.x;", "shift count out of range"),
+        ("let m = 1 << min(vec2(64, 2), vec2u(65u, 3u)).x;", "shift count out of range"),
+        ("let m = 1 << vec2u(params.u, 1u).x;", "requires a constant count"),
+        ("let m = vec2(1, 2) << vec2u(1u, 64u);", "shift count out of range"),
+        ("let m = 1 << vec2(1, 2);", "mismatched shift operand lanes"),
+        ("let v: vec2u = vec2(1, -1);", "out of u32 range"),
+        ("let v = vec2(1, 2147483648);", "out of i32 range"),
+        ("let v: vec3i = vec2(1, 2);", "expected vec3i, got vec2"),
+        ("let v = vec3(1, 2);", "vec3 constructor expects 3 lane(s), got 2"),
+        ("let v = vec2(1, 2) + vec3(1, 2, 3);", "mismatched binary operand lanes"),
+        ("let v = vec3(vec2(1, -1), 1u);", "out of u32 range"),
+        ("let v = bitcast<vec2f>(vec2(0, 0x7f800000));", "non-finite"),
+        ("let v = bitcast<vec3f>(vec3(params.u, vec2(0, 0x7f800000)));", "non-finite"),
+        ("let v = dot(vec2(1 << 40, 0), vec2(1 << 40, 0));", "overflow in dot"),
+        ("let d = vec2(1, 0); let f = uv + d;", "mixed operand types"),
+        ("let v: vec2i = vec2(1, 2) + 0.5;", "float literal cannot convert"),
+        ("let v = vec2i(px) << vec2(1, -1);", "out of u32 range"),
+        ("var u = vec2u(1u, 2u); u &= vec2(1, -1);", "out of u32 range"),
+        ("let v = -vec2(1 << 63, 0);", "abstract integer overflow"),
+        ("let v = abs(vec2(1 << 63, 0));", "abstract integer overflow"),
+        ("let m = 1 << (vec2(4294967296, 0) * vec2(4294967296, 0)).x;", "overflow"),
+    ] {
+        let r = try { load_source("ka_bad", "${head}${bad}${tail}")?.msl()? }
+        let .Err(e) = r else { assert false; continue }
+        assert e.msg.contains(want)
+    }
+    let fr = frame_values(1, 1, 0.0, 1.0, 0.5, 0.5, 0.0)
+    let p0: Vec<V> = [vint(K_U, 1, 0, 0, 0, 0)]
+    for (bad, want) in [
+        ("let v = vec3(vec2(1, -1), 1u);", "out of u32 range"),
+        ("let v = dot(vec2(1 << 40, 0), vec2(1 << 40, 0));", "overflow in dot"),
+        ("let v = -vec2(1 << 63, 0);", "abstract integer overflow"),
+        ("let v = abs(vec2(1 << 63, 0));", "abstract integer overflow"),
+        ("let m = 1 << (vec2(4294967296, 0) * vec2(4294967296, 0)).x;", "overflow"),
+    ] {
+        let cr = try {
+            let prog = parse(assemble("${head}${bad}${tail}"))?
+            eval_consts(mut prog)?
+            render_prog(prog, fr, p0, 1, 1, mut out)?
+        }
+        let .Err(ce) = cr else { assert false; continue }
+        assert ce.msg.contains(want)
+    }
+}
+
+test "msl skips folding unevaluated short-circuit logical operands" {
+    let src = "const OK_OR = true || (4294967296 * 4294967296 == 0);\n"
+        .concat("const OK_AND = false && (4294967296 * 4294967296 == 0);\n")
+        .concat("const OK_CMP = (1u == 1u) || (4294967296 * 4294967296 == 0);\n")
+        .concat("const OK_OPS = false && (-(1 << 63) == 0 || abs(1 << 63) == 0\n")
+        .concat("  || dot(vec2(1 << 40, 0), vec2(1 << 40, 0)) == 0\n")
+        .concat("  || (1 << 63) / -1 == 0 || (1 << 63) % -1 == 0\n")
+        .concat("  || 1 / 0 == 0 || 1 % 0 == 0 || (1 << 64) == 0);\n")
+        .concat("const OK_NEST = true || (false || (4294967296 * 4294967296 == 0));\n")
+        .concat("fn shade(uv: vec2f, px: vec2f) -> vec4f {\n")
+        .concat("  const LT: bool = true;\n")
+        .concat("  const LU = (1u == 1u);\n")
+        .concat("  const LF: f32 = 1.0f;\n")
+        .concat("  const LC: bool = (LF == 1.0f);\n")
+        .concat("  let r1 = true || (4294967296 * 4294967296 == 0);\n")
+        .concat("  let r2 = false && (select(0, 4294967296 * 4294967296, false) == 0);\n")
+        .concat("  let r3 = LT || (4294967296 * 4294967296 == 0);\n")
+        .concat("  let r4 = LU || (4294967296 * 4294967296 == 0);\n")
+        .concat("  let r5 = !LC && (4294967296 * 4294967296 == 0);\n")
+        .concat("  let ok = OK_OR && !OK_AND && OK_CMP && !OK_OPS && OK_NEST\n")
+        .concat("    && r1 && !r2 && r3 && r4 && !r5;\n")
+        .concat("  return vec4f(select(0.0, 1.0, ok));\n}\n")
+    let sh = load_source("ka_short_circuit", src)?
+    let out: Vec<u8> = []
+    sh.render_cpu([], 1, 1, 0.0, mut out)?
+    assert out[0] == 255
+    let msl = sh.msl()?
+    let head = "fn pred() -> bool { return true; }\nfn shade(uv: vec2f, px: vec2f) -> vec4f {\n  "
+    let tail = "\n  return vec4f(0.0);\n}\n"
+    for (bad, want) in [
+        ("let b = true && (4294967296 * 4294967296 == 0);", "overflow"),
+        ("let b = false || (4294967296 * 4294967296 == 0);", "overflow"),
+        ("let s = select(0, 4294967296 * 4294967296, false);", "overflow"),
+        ("let b = false && pred(1);", "argument"),
+        ("let b = true || 1;", "scalar bool"),
+        ("let b = false && ((1 << 1.0) == 0);", "shift count"),
+    ] {
+        let r = try { load_source("ka_sc_bad", "${head}${bad}${tail}")?.msl()? }
+        let .Err(e) = r else { assert false; continue }
+        assert e.msg.contains(want)
+    }
+    if std.os.target_os() == 1u8 {
+        provide { std.sys.Host } {
+            let req = msl_require_metal_env(true)
+            let td = std.r#test.TempDir.with_prefix("shader_msl_sc")?
+            defer std.r#test.TempDir.close_quiet(move td)
+            let ok = msl_test_compile(td.join("sc.metal")?, td.join("sc.air")?, msl)?
+            if !ok && req { assert false }
+        }
+    }
+}
+
+test "msl keeps speculative local int folding non-failing on dynamic expressions" {
+    let head = "fn shade(uv: vec2f, px: vec2f) -> vec4f {\n  let x = 1e30f;\n  let h = x * x;\n"
+    let tail = "\n  return vec4f(f32(n));\n}\n"
+    let sh_a = load_source("ka_dyn_a", "${head}  let n = u32(h + uv.x);${tail}")?
+    let sh_b = load_source("ka_dyn_b", "${head}  let n = u32(uv.x + h);${tail}")?
+    let sh_c = load_source("ka_dyn_c", "${head}  let n = u32(h);${tail}")?
+    let out_a: Vec<u8> = []
+    let out_b: Vec<u8> = []
+    sh_a.render_cpu([], 1, 1, 0.0, mut out_a)?
+    sh_b.render_cpu([], 1, 1, 0.0, mut out_b)?
+    assert out_a[0] == out_b[0]
+    let msl_a = sh_a.msl()?
+    let _ = sh_b.msl()?
+    let _ = sh_c.msl()?
+    let bc_src = "${head}  let n = u32(h + uv.x);\n  return vec4f(bitcast<f32>(n));\n}\n"
+    let bc_err = try { load_source("ka_dyn_bc", bc_src)?.msl()? }
+    let .Err(be) = bc_err else { assert false; return }
+    assert be.msg.contains("non-finite")
+    if std.os.target_os() == 1u8 {
+        provide { std.sys.Host } {
+            let req = msl_require_metal_env(true)
+            let td = std.r#test.TempDir.with_prefix("shader_msl_dyn")?
+            defer std.r#test.TempDir.close_quiet(move td)
+            let ok = msl_test_compile(td.join("dyn.metal")?, td.join("dyn.air")?, msl_a)?
+            if !ok && req { assert false }
+        }
+    }
+}
+
+test "msl omits unreferenced callees from elided short-circuit and folded expressions" {
+    let src = "fn p_dead() -> bool { return true; }\n"
+        .concat("fn p_live() -> bool { return true; }\n")
+        .concat("fn p_shift() -> bool { return true; }\n")
+        .concat("fn p_let() -> bool { return true; }\n")
+        .concat("fn p_lshift() -> bool { return true; }\n")
+        .concat("fn p_const() -> bool { return true; }\n")
+        .concat("fn shade(uv: vec2f, px: vec2f) -> vec4f {\n")
+        .concat("  let dead = select(0u, 1u, false && p_dead());\n")
+        .concat("  let live = false && p_live();\n")
+        .concat("  let s = 1 << select(0u, 1u, false && p_shift());\n")
+        .concat("  let bf = false;\n")
+        .concat("  let dead_let = select(0u, 1u, bf && p_let());\n")
+        .concat("  let s_let = 1 << select(0u, 1u, bf && p_lshift());\n")
+        .concat("  const C = select(0u, 1u, bf && p_const());\n")
+        .concat("  return vec4f(select(0.0, 1.0, !live && s == 1i && s_let == 1i && C == 0u));\n")
+        .concat("}\n")
+    let sh = load_source("ka_elided_calls", src)?
+    let out: Vec<u8> = []
+    sh.render_cpu([], 1, 1, 0.0, mut out)?
+    assert out[0] == 255
+    let msl = sh.msl()?
+    let dead_src = "fn p() -> bool { return true; }\n"
+        .concat("fn shade(uv: vec2f, px: vec2f) -> vec4f {\n")
+        .concat("  let d = select(0u, 1u, false && p());\n  return vec4f(0.0);\n}\n")
+    assert !load_source("ka_dead_only", dead_src)?.msl()?.contains("static bool _sf_")
+    if std.os.target_os() == 1u8 {
+        provide { std.sys.Host } {
+            let req = msl_require_metal_env(true)
+            let td = std.r#test.TempDir.with_prefix("shader_msl_call")?
+            defer std.r#test.TempDir.close_quiet(move td)
+            let ok = msl_test_compile(td.join("call.metal")?, td.join("call.air")?, msl)?
+            if !ok && req { assert false }
+        }
+    }
+}
+
+test "msl keeps runtime let dependency when folding local consts for short-circuit" {
+    let head = "fn shade(uv: vec2f, px: vec2f) -> vec4f {\n  let n = 1u;\n  "
+    let tail = " (4294967296 * 4294967296 == 0);\n  return vec4f(select(0.0, 1.0, ok));\n}\n"
+    for body in [
+        "const C = n;\n  const T: bool = C == 1u;\n  let ok = T ||",
+        "const C = 1 << n;\n  const T = C == 2;\n  let ok = T ||",
+        "let ok = ((1 << n) == 2) ||",
+        "let ok = ((1 << n) != 2) &&",
+    ] {
+        let r = try { load_source("ka_sc_let", "${head}${body}${tail}")?.msl()? }
+        let .Err(e) = r else { assert false; continue }
+        assert e.msg.contains("overflow")
+    }
+    let ok_src = "fn shade(uv: vec2f, px: vec2f) -> vec4f {\n"
+        .concat("  const N = 1u;\n  const C = N;\n  const T: bool = C == 1u;\n")
+        .concat("  let ok = T || (4294967296 * 4294967296 == 0);\n")
+        .concat("  return vec4f(select(0.0, 1.0, ok));\n}\n")
+    let _ = load_source("ka_sc_const", ok_src)?.msl()?
 }

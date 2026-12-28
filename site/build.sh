@@ -4,7 +4,7 @@
 set -eu
 
 BLOOD_WEB_REPO="${BLOOD_WEB_REPO:-https://github.com/anomalyco/blood-web.git}"
-BLOOD_WEB_REV="${BLOOD_WEB_REV:-5dabcfa6075f2bbea48917e94f46b3ecaa34bf3f}"
+BLOOD_WEB_REV="${BLOOD_WEB_REV:-c5a040364734a80a847bca44cd63f6c66fcfdd15}"
 BLOOD_BIN="${BLOOD_BIN:-blood}"
 BLOOD_DB="${BLOOD_DB:-target/blood-store}"
 BASE_PATH="${BASE_PATH:-}"
@@ -30,6 +30,7 @@ export BLOOD_CALLS=off
 "$BLOOD_BIN" --db "$BLOOD_DB" lint
 if [ "${SKIP_TESTS:-0}" != "1" ]; then
   "$BLOOD_BIN" --db "$BLOOD_DB" test --engine native worker/worker_tests.blood
+  "$BLOOD_BIN" --db "$BLOOD_DB" test --engine native builder/changelog_tests.blood
 fi
 
 "$BLOOD_BIN" --db "$BLOOD_DB" build bl_app.root -o target/page.wasm --emit cdylib --target wasm32-unknown-unknown --opt z

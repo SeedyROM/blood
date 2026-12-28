@@ -260,8 +260,8 @@ typedef struct LinuxShell {
     bool      quit_pending;
     uint32_t  quit_pending_mods;
     uint64_t  quit_pending_ns;
-    bool      hidden_pending;
-    uint64_t  hidden_pending_ns;
+    bool      ev_hidden_pending;
+    uint64_t  ev_hidden_pending_ns;
     LinuxPosts posts;
 #if UI_LINUX_HAS_ATSPI && UI_LINUX_A11Y_ENABLED
     UiLinuxA11y *a11y;

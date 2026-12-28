@@ -5456,6 +5456,8 @@ typedef struct LinuxShell {
     bool quit_pending;
     uint32_t quit_pending_mods;
     uint64_t quit_pending_ns;
+    bool ev_hidden_pending;
+    uint64_t ev_hidden_pending_ns;
     UiLinuxA11y *a11y;
     UiImeBuf ime_preedit;
     UiImeCommitQueue ime_commits;

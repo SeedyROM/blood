@@ -354,7 +354,7 @@ int main(void) {
             ui_linux_push(&s, (HostEvent){ .kind = UI_INBOX_EV_UP, .a = (int32_t)i, .t_ns = i + 1u });
         }
         atomic_store(&p.send_close_on_sync, 1);
-        assert(wl_display_roundtrip(s.wl_dpy) >= 0 && s.hidden_pending);
+        assert(wl_display_roundtrip(s.wl_dpy) >= 0 && s.ev_hidden_pending);
         HostEvent batch[128];
         uint32_t ups = 0u, hids = 0u;
         for (int b = 0; b < 2; b++) {
@@ -365,7 +365,7 @@ int main(void) {
                 else if (batch[i].kind == UI_EV_HIDDEN) hids++;
             }
         }
-        assert(ups == INBOX_CAP - 1u && hids == 1u && !s.hidden_pending);
+        assert(ups == INBOX_CAP - 1u && hids == 1u && !s.ev_hidden_pending);
 
         // Late zwlr_layer_shell_v1 after wl_surf exists is ignored so an xdg panel keeps its role.
         WaylandRegistry late_reg = { .shell = &s };

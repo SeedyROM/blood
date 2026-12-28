@@ -1,7 +1,6 @@
-/// Typed release targets, compiler/tag versions, and `.github/release/tools.json` decoding shared
-/// by `bdev` release commands. Secret-holding workflows under `.github/release/` stay standalone
-/// by design (see `.github/release/lib.sh`); this module mirrors and validates their schema for
-/// in-repo Blood callers without duplicating the published tool list.
+/// Typed release targets and compiler/tag version helpers shared by `bdev` release commands.
+/// Published tool metadata stays solely in `.github/release/tools.json`, owned by the standalone
+/// scripts under `.github/release/`.
 namespace bdev
 
 priv const COMPILER_VERSION_NAMES: [str; 3] = [
@@ -9,9 +8,6 @@ priv const COMPILER_VERSION_NAMES: [str; 3] = [
     "BLOOD_VERSION_MINOR",
     "BLOOD_VERSION_PATCH",
 ]
-
-/// Homebrew's strict ceiling on formula descriptions (matches `.github/release/plan.sh`).
-priv const TOOL_SUMMARY_MAX_CHARS: u64 = 80u64
 
 /// A release target the release tooling knows how to name and check.
 @derive(std.Eq, std.Show, std.Json, Copy)
@@ -25,16 +21,6 @@ pub enum ReleaseTarget {
     WindowsArm64
 }
 
-priv const RELEASE_TARGETS: [ReleaseTarget; 7] = [
-    ReleaseTarget.MacosArm64,
-    ReleaseTarget.MacosX64,
-    ReleaseTarget.LinuxX86_64,
-    ReleaseTarget.LinuxX86_64Baseline,
-    ReleaseTarget.LinuxArm64,
-    ReleaseTarget.WindowsX86_64,
-    ReleaseTarget.WindowsArm64,
-]
-
 /// The target's stable spelling, which is also what a file name carries.
 pub fn ReleaseTarget.label(target: ReleaseTarget) -> str {
     match target {
@@ -46,27 +32,6 @@ pub fn ReleaseTarget.label(target: ReleaseTarget) -> str {
         ReleaseTarget.WindowsX86_64 => "windows-x86_64",
         ReleaseTarget.WindowsArm64 => "windows-arm64",
     }
-}
-
-/// The canonical target spelling used in `.github/release/tools.json`.
-priv fn release_target_registry_label(target: ReleaseTarget) -> str {
-    match target {
-        ReleaseTarget.MacosArm64 => "macos-arm64",
-        ReleaseTarget.MacosX64 => "macos-x64",
-        ReleaseTarget.LinuxX86_64 => "linux-x64",
-        ReleaseTarget.LinuxX86_64Baseline => "linux-x64-baseline",
-        ReleaseTarget.LinuxArm64 => "linux-arm64",
-        ReleaseTarget.WindowsX86_64 => "windows-x64",
-        ReleaseTarget.WindowsArm64 => "windows-arm64",
-    }
-}
-
-/// Parses a canonical `.github/release/tools.json` target label (rejecting aliases).
-priv fn release_target_from_registry(name: str) -> Option<ReleaseTarget> {
-    for target in RELEASE_TARGETS {
-        if release_target_registry_label(target) == name { return .Some(target) }
-    }
-    .None
 }
 
 /// Whether `target` ships a Windows PE binary inside a `.zip` archive.
@@ -129,8 +94,9 @@ priv fn parse_release_tag(tag: str) -> Option<ReleaseVersion> {
 }
 
 /// Selects the highest canonical final `vX.Y.Z` tag in `tags_text` (one tag per line) strictly
-/// below `current`, matching `.github/release/compiler-plan.sh` so backports never pick a newer
-/// tag.
+/// below `current`, so backports never pick a newer tag. Shares the numeric ordering of
+/// `.github/release/compiler-plan.sh`, though that script filters published stable GitHub Releases
+/// (with a seed fallback) whereas `release-diff --draft` passes local Git tags.
 priv fn pick_prev_release_tag(tags_text: str, current: ReleaseVersion) -> Option<str> {
     let best: Option<ReleaseVersion> = .None
     for raw in std.text.lines(tags_text) {
@@ -204,164 +170,4 @@ priv fn parse_compiler_version(text: str) -> Result<ReleaseVersion, str> {
         vals[i] = v
     }
     .Ok(ReleaseVersion { major: vals[0u64], minor: vals[1u64], patch: vals[2u64] })
-}
-
-/// One validated entry from `.github/release/tools.json`.
-@derive(std.Eq, std.Show)
-priv struct ToolSpec {
-    name: str,
-    app: str,
-    summary: str,
-    homepage: str,
-    targets: Vec<ReleaseTarget>,
-    aur_provides: bool,
-    depends: Vec<str>,
-}
-
-/// Matches `.github/release/lib.sh`'s `^[a-z0-9]([a-z0-9-]*[a-z0-9])?$` slug rule.
-priv fn tool_slug_valid(s: str) -> bool {
-    let b: [u8] = s
-    if b.len() == 0u64 || b[0u64] == '-' || b[b.len() - 1u64] == '-' { return false }
-    for c in b {
-        let ok: bool = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-'
-        if !ok { return false }
-    }
-    true
-}
-
-priv fn tool_homepage_valid(url: str) -> bool {
-    if !url.starts_with("https://") || url.len() <= 8u64 { return false }
-    let b: [u8] = url
-    for c in b {
-        if c <= 32u8 || c >= 127u8 { return false }
-    }
-    true
-}
-
-priv fn parse_tool_targets(tool: str, val: std.json.Value) -> Result<Vec<ReleaseTarget>, str> {
-    let std.json.Value.List { items } = val else {
-        return .Err("tools.json '${tool}': 'targets' must be an array")
-    }
-    if items.len() == 0u64 { return .Err("tools.json '${tool}': 'targets' must not be empty") }
-    let out: Vec<ReleaseTarget> = Vec.with_capacity(items.len())
-    for i in 0u64..items.len() {
-        let std.json.Value.Str { value } = items.get(i).clone() else {
-            return .Err("tools.json '${tool}': every target must be a string")
-        }
-        let .Some(target) = release_target_from_registry(value) else {
-            return .Err("tools.json '${tool}': unknown or non-canonical target '${value}'")
-        }
-        if out.contains(target) {
-            return .Err("tools.json '${tool}': duplicate target '${value}'")
-        }
-        out.push(target)
-    }
-    .Ok(out)
-}
-
-priv fn parse_tool_depends(tool: str, val: std.json.Value) -> Result<Vec<str>, str> {
-    let std.json.Value.List { items } = val else {
-        return .Err("tools.json '${tool}': 'depends' must be an array")
-    }
-    let out: Vec<str> = Vec.with_capacity(items.len())
-    for i in 0u64..items.len() {
-        let std.json.Value.Str { value } = items.get(i).clone() else {
-            return .Err("tools.json '${tool}': every entry in 'depends' must be a string")
-        }
-        if value == tool { return .Err("tools.json '${tool}': cannot depend on itself") }
-        if out.contains(value) { return .Err("tools.json '${tool}': duplicate dependency '${value}'") }
-        out.push(value)
-    }
-    .Ok(out)
-}
-
-priv fn parse_tool_entry(move name: str, entry: std.json.Value) -> Result<ToolSpec, str> {
-    if !tool_slug_valid(name) { return .Err("tools.json: invalid tool name '${name}'") }
-    let std.json.Value.Object { keys, values } = entry else {
-        return .Err("tools.json '${name}': entry must be an object")
-    }
-    let seen: std.BTreeSet<str> = std.BTreeSet.new()
-    let app: str = name.clone()
-    let summary_opt: Option<str> = .None
-    let homepage_opt: Option<str> = .None
-    let targets_opt: Option<Vec<ReleaseTarget>> = .None
-    let aur_provides: bool = true
-    let depends: Vec<str> = []
-    for i in 0u64..keys.len() {
-        let k: str = keys.get(i).clone()
-        let v: std.json.Value = values.get(i).clone()
-        if !seen.insert(k.clone()) { return .Err("tools.json '${name}': duplicate field '${k}'") }
-        if k == "app" {
-            let std.json.Value.Str { value } = v else {
-                return .Err("tools.json '${name}': 'app' must be a string")
-            }
-            if !tool_slug_valid(value) {
-                return .Err("tools.json '${name}': invalid app directory '${value}'")
-            }
-            app = value
-        } else if k == "summary" {
-            let std.json.Value.Str { value } = v else {
-                return .Err("tools.json '${name}': 'summary' must be a string")
-            }
-            let chars: u64 = std.text.char_count(value)
-            if chars == 0u64 || chars >= TOOL_SUMMARY_MAX_CHARS {
-                return .Err("tools.json '${name}': 'summary' must be 1..79 characters")
-            }
-            summary_opt = .Some(value)
-        } else if k == "homepage" {
-            let std.json.Value.Str { value } = v else {
-                return .Err("tools.json '${name}': 'homepage' must be a string")
-            }
-            if !tool_homepage_valid(value) {
-                return .Err("tools.json '${name}': 'homepage' must be a valid https:// URL")
-            }
-            homepage_opt = .Some(value)
-        } else if k == "targets" {
-            targets_opt = .Some(parse_tool_targets(name, v)?)
-        } else if k == "aur_provides" {
-            let std.json.Value.Bool { value } = v else {
-                return .Err("tools.json '${name}': 'aur_provides' must be a boolean")
-            }
-            aur_provides = value
-        } else if k == "depends" {
-            depends = parse_tool_depends(name, v)?
-        } else {
-            return .Err("tools.json '${name}': unknown field '${k}'")
-        }
-    }
-    let .Some(summary) = summary_opt else { return .Err("tools.json '${name}': missing 'summary'") }
-    let .Some(homepage) = homepage_opt else { return .Err("tools.json '${name}': missing 'homepage'") }
-    let .Some(targets) = targets_opt else { return .Err("tools.json '${name}': missing 'targets'") }
-    .Ok(ToolSpec { name, app, summary, homepage, targets, aur_provides, depends })
-}
-
-/// Strictly decodes and validates `.github/release/tools.json` in file order.
-priv fn parse_tool_catalog(raw: str) -> Result<Vec<ToolSpec>, str> {
-    let doc: std.json.Value = try { std.json.decode<std.json.Value>(raw)? } catch {
-        _ => return .Err("tools.json: invalid JSON"),
-    }
-    let std.json.Value.Object { keys, values } = doc else {
-        return .Err("tools.json: root must be a JSON object")
-    }
-    if keys.len() == 0u64 { return .Err("tools.json: must list at least one tool") }
-    let names: std.BTreeSet<str> = std.BTreeSet.new()
-    let summaries: std.BTreeSet<str> = std.BTreeSet.new()
-    let out: Vec<ToolSpec> = Vec.with_capacity(keys.len())
-    for i in 0u64..keys.len() {
-        let name: str = keys.get(i).clone()
-        if !names.insert(name.clone()) { return .Err("tools.json: duplicate tool '${name}'") }
-        let spec: ToolSpec = parse_tool_entry(move name, values.get(i).clone())?
-        if !summaries.insert(spec.summary.clone()) {
-            return .Err("tools.json '${spec.name}': duplicate summary")
-        }
-        out.push(spec)
-    }
-    for spec in out.view_of() {
-        for dep in spec.depends.view_of() {
-            if !names.contains(dep) {
-                return .Err("tools.json '${spec.name}': unknown dependency '${dep}'")
-            }
-        }
-    }
-    .Ok(out)
 }

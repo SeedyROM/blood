@@ -114,57 +114,68 @@ test "zero-leak sweep refuses the private org for published tools in text" {
 
 test "release tools.json entries have distinct short summaries and valid targets" {
     provide { std.sys.SystemFs } {
-        let root: str = std.sys.Fs.resolve(".")?
-        let flavor: std.path.PathFlavor = std.path.host_flavor()
-        let raw: str = std.sys.Fs.read_text(std.path.join_in(flavor, root, ".github/release/tools.json"))?
-        let .Ok(tools) = parse_tool_catalog(raw) else { assert false; return }
-        let bpm_targets: [ReleaseTarget; 5] = [
-            .LinuxX86_64, .LinuxX86_64Baseline, .LinuxArm64, .MacosArm64, .WindowsX86_64,
-        ]
-        let saw_bpm: bool = false
-        let saw_blood_tools: bool = false
-        let saw_bawk: bool = false
-        let saw_bgrep: bool = false
-        for spec in tools.view_of() {
-            assert !spec.summary.contains("ripgrep") || spec.name == "bgrep"
-            if spec.name == "bpm" {
-                saw_bpm = true
-                assert spec.targets.len() == bpm_targets.len
-                for j in 0u64..bpm_targets.len { assert spec.targets[j] == bpm_targets[j] }
-            } else if spec.name == "blood-tools" {
-                saw_blood_tools = true
-                assert spec.depends.len() == 5u64
-            } else if spec.name == "bawk" {
-                saw_bawk = true
-                assert spec.app == "bawk2" && spec.aur_provides
-            } else if spec.name == "bgrep" {
-                saw_bgrep = true
-                assert !spec.aur_provides
-            }
-        }
-        assert saw_bpm && saw_blood_tools && saw_bawk && saw_bgrep
-    }
-
-    // 79-char multibyte UTF-8 summary passes (matches jq length, not UTF-8 byte length).
-    let ok_79: str = "${std.text.repeat("a", 78u64)}\u{00e9}"
-    assert parse_tool_catalog("{\"t\":{\"summary\":\"${ok_79}\",\"homepage\":\"https://blood-lang.org\",\"targets\":[\"linux-x64\"]}}") is .Ok(_)
-    let bad_80: str = std.text.repeat("a", 80u64)
-    let bad_cases: [str; 12] = [
-        "{}",
-        "{\"Bad\":{\"summary\":\"ok\",\"homepage\":\"https://blood-lang.org\",\"targets\":[\"linux-x64\"]}}",
-        "{\"t\":{\"app\":\"../x\",\"summary\":\"ok\",\"homepage\":\"https://blood-lang.org\",\"targets\":[\"linux-x64\"]}}",
-        "{\"t\":{\"summary\":\"${bad_80}\",\"homepage\":\"https://blood-lang.org\",\"targets\":[\"linux-x64\"]}}",
-        "{\"a\":{\"summary\":\"same\",\"homepage\":\"https://blood-lang.org\",\"targets\":[\"linux-x64\"]},\"b\":{\"summary\":\"same\",\"homepage\":\"https://blood-lang.org\",\"targets\":[\"linux-x64\"]}}",
-        "{\"t\":{\"summary\":\"ok\",\"homepage\":\"http://blood-lang.org\",\"targets\":[\"linux-x64\"]}}",
-        "{\"t\":{\"summary\":\"ok\",\"homepage\":\"https://blood-lang.org\",\"targets\":[]}}",
-        "{\"t\":{\"summary\":\"ok\",\"homepage\":\"https://blood-lang.org\",\"targets\":[\"linux-x86_64\"]}}",
-        "{\"t\":{\"summary\":\"ok\",\"homepage\":\"https://blood-lang.org\",\"targets\":[\"linux-x64\",\"linux-x64\"]}}",
-        "{\"t\":{\"summary\":\"ok\",\"homepage\":\"https://blood-lang.org\",\"targets\":[\"linux-x64\"],\"depends\":[\"t\"]}}",
-        "{\"t\":{\"summary\":\"ok\",\"homepage\":\"https://blood-lang.org\",\"targets\":[\"linux-x64\"],\"depends\":[\"missing\"]}}",
-        "{\"t\":{\"summary\":\"ok\",\"homepage\":\"https://blood-lang.org\",\"targets\":[\"linux-x64\"],\"extra\":1}}",
+    let root: str = std.sys.Fs.resolve(".")?
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    let raw: str = std.sys.Fs.read_text(std.path.join_in(flavor, root, ".github/release/tools.json"))?
+    let doc: std.json.Value = std.json.decode<std.json.Value>(raw)?
+    // The five publishable tool targets documented in `docs/releasing.md` (excludes
+    // inspector-only targets such as `macos-x64` and `windows-arm64`).
+    let publishable_targets: [str; 5] = [
+        "linux-x64", "linux-x64-baseline", "linux-arm64", "macos-arm64", "windows-x64",
     ]
-    for bad in bad_cases {
-        assert parse_tool_catalog(bad) is .Err(_)
+    let summaries: Vec<str> = []
+    let saw_bpm: bool = false
+    let saw_blood_tools: bool = false
+    match doc {
+        std.json.Value.Object { keys, values } => {
+            assert keys.len() > 0u64
+            assert keys.len() == values.len()
+            for i in 0u64..keys.len() {
+                let name: str = keys.get(i).clone()
+                let entry: std.json.Value = values.get(i).clone()
+                match entry.get("summary")? {
+                    std.json.Value.Str { value } => {
+                        // Matches `.github/release/plan.sh` (`jq` `length`, < 80 characters).
+                        let chars: u64 = std.text.char_count(value)
+                        assert chars > 0u64 && chars < 80u64
+                        assert !value.contains("ripgrep") || name == "bgrep"
+                        for prev in summaries.view_of() { assert prev != value }
+                        summaries.push(value)
+                    },
+                    _ => assert false,
+                }
+                match entry.get("targets")? {
+                    std.json.Value.List { items } => {
+                        assert items.len() > 0u64
+                        for j in 0u64..items.len() {
+                            let std.json.Value.Str { value } = items.get(j).clone() else {
+                                assert false
+                                continue
+                            }
+                            let known: bool = false
+                            for pt in publishable_targets {
+                                if value == pt { known = true }
+                            }
+                            assert known
+                        }
+                        if name == "bpm" {
+                            // `apps/bpm` publishes all five targets, including Windows x64.
+                            assert items.len() == publishable_targets.len
+                            for j in 0u64..publishable_targets.len {
+                                assert items.get(j) == std.json.Value.Str { value: publishable_targets[j].clone() }
+                            }
+                        }
+                    },
+                    _ => assert false,
+                }
+                if name == "bpm" { saw_bpm = true }
+                if name == "blood-tools" { saw_blood_tools = true }
+            }
+        },
+        _ => assert false,
+    }
+    assert saw_bpm
+    assert saw_blood_tools
     }
 }
 

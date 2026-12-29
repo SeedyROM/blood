@@ -423,7 +423,7 @@ priv fn raise_message(kind: RaiseKind, move raw: OwnedVal) -> TriggerFlow {
 
 priv fn open_command(mut p: Pager, cat: Catalog, cache: TriggerCache, owner: Table, event: EventFrame,
                 step: TriggerStep, values: [OwnedVal],
-                facts: Evidence, mut budget: CallBudget) -> TriggerCursor needs { std.sys.Fs } fails { Error } {
+                mut facts: Evidence, mut tmp: TreeWork, mut budget: CallBudget) -> TriggerCursor needs { std.sys.Fs } fails { Error } {
     let floor = p.work.spool_top
     let e = exec_scratch()
     e.hash_key = cache.hash_key
@@ -473,7 +473,7 @@ priv fn open_command(mut p: Pager, cat: Catalog, cache: TriggerCache, owner: Tab
             .Virtual(id) => virtual_targets(mut p, cat, id, q, mut rows)?,
             .Table(ti) => {
                 let w = statement_work()
-                let _ = mu_select(mut p, cat, ti, q, facts, mut e, mut w)?
+                let _ = mu_select_for_modify(mut p, cat, ti, q, mut facts, mut e, mut w, mut tmp)?
                 rows = move w.targets
             }
         }
@@ -644,8 +644,8 @@ priv fn leave_trigger(mut p: Pager, mut stack: TriggerStack, mut frame: EventRes
 
 /// Peer order is newest-first. With recursion disabled it is the same
 /// program on the active path which is suppressed, not all nested calls.
-priv fn run_triggers(mut p: Pager, cat: Catalog, state: RuleState, facts: Evidence, mut frame: EventResume,
-                at: FireAt, mut stack: TriggerStack, mut work: StatementWork) -> TriggerStepFlow needs { std.sys.Fs } fails { Error } {
+priv fn run_triggers(mut p: Pager, cat: Catalog, state: RuleState, mut facts: Evidence, mut frame: EventResume,
+                at: FireAt, mut stack: TriggerStack, mut work: StatementWork, mut tmp: TreeWork) -> TriggerStepFlow needs { std.sys.Fs } fails { Error } {
     if frame.event.silent { return .Complete }
     let .Some(objects) = cat.objects else { fail Error.Corrupt }
     let ntrig = objects.triggers.len()
@@ -706,7 +706,7 @@ priv fn run_triggers(mut p: Pager, cat: Catalog, state: RuleState, facts: Eviden
             continue
         }
         if frame.cursor is .None && step.verb == .Insert && p.fast_paths && !(p.lease.guard is .Absent | .Watch) {
-            let effective_mode = trigger_mode(frame.mode, step.mode)
+            let effective_mode = trigger_mode(.Insert, frame.mode, step.mode)
             if try_direct_trigger_insert(mut p, cat, owner, frame.event, step, id, effective_mode, stack.budget.bytes)? is .Some(event) {
                 frame.single_done = true
                 return .Submit(move event, effective_mode)
@@ -731,13 +731,17 @@ priv fn run_triggers(mut p: Pager, cat: Catalog, state: RuleState, facts: Eviden
         frame.cursor = .None
         let cursor = match move current {
             .Some(existing) => move existing,
-            .None => open_command(mut p, cat, state.cache, owner, frame.event, step, values.view_of(), facts, mut stack.budget)?,
+            .None => open_command(mut p, cat, state.cache, owner, frame.event, step, values.view_of(), mut facts, mut tmp, mut stack.budget)?,
         }
         let child = command_row(mut p, cat, state.cache, owner, frame.event, step,
             values.view_of(), id, mut cursor, mut stack.budget)?
         if child is .Some(event) {
             frame.cursor = .Some(move cursor)
-            let policy = if step.target is .Some(.Virtual(_)) { step.mode } else { trigger_mode(frame.mode, step.mode) }
+            let policy = if step.target is .Some(.Virtual) {
+                step.mode
+            } else {
+                trigger_mode(event.verb, frame.mode, step.mode)
+            }
             return .Submit(move event, policy)
         }
         if cursor.floor > p.work.spool_top { fail Error.Corrupt }

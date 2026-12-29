@@ -197,9 +197,22 @@ pub fn selected_test_vm_only(t: SelectedTest) -> bool {
     t.abi.vm_only()
 }
 
+priv const TAPED_REPLAY_VM_GAP: str = "taped replay tests require VM execution"
+
+/// Reason `p` and `abi` require the VM, or `.None` when native execution is allowed.
+priv fn vm_only_reason(p: TestPolicy, abi: blood.query.TestCasePlan) -> Option<str> {
+    if abi.uses_fibers { .Some(SIM_NATIVE_FIBER_GAP) }
+    else if abi.vm_only() { .Some("width-bearing taped tests require VM execution") }
+    else if p.trace { .Some("trace requires VM execution") }
+    else if p.source is .Search(_) { .Some("search requires VM execution") }
+    else if abi.has_tape && p.source is .Replay(_) { .Some(TAPED_REPLAY_VM_GAP) }
+    else { .None }
+}
+
 priv fn selected_engine(p: TestPolicy, abi: blood.query.TestCasePlan, tier: blood.query.TestTier, process: bool, span: SimSpan, prop: Option<blood.PropMeta> = .None) -> TestEngine fails { TestUnavailable } {
     if p.trace && (span.count != 1 || p.source is .Search(_)) { fail TestUnavailable { why: "trace requires one case; use --seeds START:1" } }
-    let vm = abi.vm_only() || p.trace || p.source is .Search(_) || (abi.has_tape && p.source is .Replay(_))
+    let vm_why = vm_only_reason(p, abi)
+    let vm = vm_why is .Some(_)
     let release = p.effective_release()
     let guarded = p.effective_guard().enabled()
     let san_enabled = p.sanitizer.is_enabled()
@@ -214,8 +227,7 @@ priv fn selected_engine(p: TestPolicy, abi: blood.query.TestCasePlan, tier: bloo
             else if (p.sanitized || guarded) && p.engine is .Vm { "allocator checks require native execution" }
             else if release && p.engine is .Vm { "release mode requires native execution" }
             else if p.sanitized && p.engine is .Auto && !guarded && !release && !san_enabled { "allocator checks require native execution" }
-            else if abi.uses_fibers { SIM_NATIVE_FIBER_GAP }
-            else { "tape, search and trace require VM execution" }
+            else { vm_why ?? "selected mode requires native execution" }
         let vm_only_skip: Option<str> = if !host && abi.vm_only() && p.vm_only_skip_check() is .Some(label) {
             let kind = if abi.uses_fibers { "VM fibers" } else { "width-bearing taped test" }
             .Some("vm-only: $kind cannot run under native $label checks")
@@ -470,23 +482,37 @@ pub fn selected_test_binary(mut disk: blood.drive_core.Disk, move prog: blood.qu
     let _ = blood.emit.link_native_test_package(link, native, dir, cc_path, cc, mut disk, t.name)?
 }
 
-/// Formats the bounded, terminal-safe detail for a timed-out native test case.
-/// Strips internal test-output markers once via [[strip_expect_markers]] before escaping so raw
-/// `0x1e`/`0x1f` expect records are dropped rather than rendered as `\x1e`/`\x1f` or counted
-/// against the cap. Returns `"case timed out after <limit_ms> ms"` when the result is empty or
-/// ASCII-whitespace-only; otherwise trims trailing ASCII whitespace and appends it escaped and
-/// bounded via [[blood.format_fail_msg]] (`blood.FAIL_MSG_MAX_OUT_BYTES` plus truncation suffix).
-pub fn format_timeout_detail(limit_ms: u64, stderr: str) -> str {
-    let head = "case timed out after $limit_ms ms"
-    if has_expect_marker(stderr) {
-        let stripped = strip_expect_markers(stderr)
+/// Strips internal test-output markers once, trims trailing ASCII whitespace, and escapes/bounds
+/// one timed-out child stream via [[blood.format_fail_msg]]. Returns `""` when empty.
+priv fn format_timeout_stream(stream: str) -> str {
+    if has_expect_marker(stream) {
+        let stripped = strip_expect_markers(stream)
         let trimmed = stripped.trim_end_view()
-        if trimmed.len() == 0 { return head }
-        return "$head\n${blood.format_fail_msg(trimmed)}"
+        if trimmed.len() == 0 { return "" }
+        return blood.format_fail_msg(trimmed)
     }
-    let trimmed = stderr.trim_end_view()
-    if trimmed.len() == 0 { return head }
-    "$head\n${blood.format_fail_msg(trimmed)}"
+    let trimmed = stream.trim_end_view()
+    if trimmed.len() == 0 { return "" }
+    blood.format_fail_msg(trimmed)
+}
+
+/// Formats the bounded, terminal-safe detail for a timed-out native test case.
+/// Processes `stdout` and `stderr` independently: strips internal test-output markers once via
+/// [[strip_expect_markers]] before escaping so raw `0x1e`/`0x1f` expect records are dropped rather
+/// than rendered as `\x1e`/`\x1f`, counted against the cap, or matched across the stream boundary;
+/// trims trailing ASCII whitespace; and escapes and bounds each non-empty stream via
+/// [[blood.format_fail_msg]] (`blood.FAIL_MSG_MAX_OUT_BYTES` plus truncation suffix per stream, so
+/// a large `stdout` cannot drop `stderr`). Returns `"case timed out after <limit_ms> ms"` when
+/// both streams are empty or ASCII-whitespace-only; otherwise appends the non-empty formatted
+/// streams joined by `"\n"` (`stdout` first).
+pub fn format_timeout_detail(limit_ms: u64, stdout: str, stderr: str) -> str {
+    let head = "case timed out after $limit_ms ms"
+    let out = format_timeout_stream(stdout)
+    let err = format_timeout_stream(stderr)
+    if out.len() == 0 && err.len() == 0 { return head }
+    if out.len() == 0 { return "$head\n$err" }
+    if err.len() == 0 { return "$head\n$out" }
+    "$head\n$out\n$err"
 }
 
 /// Prefix emitted by `guard_warn_once` in `std/rt/guard.blood` on allocator fallback.
@@ -567,7 +593,10 @@ priv fn observe_child(mut out: TestObservation, t: SelectedTest, seed: u64, resu
             out.detail = skip_case_index_detail(case_index, case_limit)
         }
         .Refused { .. } => { out.stop = .Gap; out.detail = "native test did not start"; return }
-        .Timeout { limit_ms, .. } => { out.stop = .Timeout; out.detail = format_timeout_detail(limit_ms, row.stderr) }
+        .Timeout { limit_ms, .. } => {
+            out.stop = .Timeout
+            out.detail = format_timeout_detail(limit_ms, row.stdout, row.stderr)
+        }
         .Fail { message, exit_code, expect_frame, .. } => {
             out.stop = .Failed
             if message == "" {
@@ -931,7 +960,7 @@ priv fn run_native_prop(
     batch_cap_override: Option<u64> = .None,
 ) -> TestObservation needs { std.os.Libc } {
     if p.source is .Replay(_) {
-        return TestObservation { stop: .Gap, detail: "taped replay tests require VM execution", ..out }
+        return TestObservation { stop: .Gap, detail: TAPED_REPLAY_VM_GAP, ..out }
     }
     let is_prop = t.prop is .Some(_)
     let tape_mode: u8 = if is_prop { std.rt.PROP_TAPE_MODE_FRESH_BIASED } else { std.rt.PROP_TAPE_MODE_FRESH }
@@ -1495,14 +1524,6 @@ pub fn validate_selected_test_slot(prog: blood.query.ClosedBundle, t: SelectedTe
     ValidatedCohortIndex.lookup_bundle(index, prog, t)
 }
 
-/// Validate `t` against a canonical sorted `LinkInputs` (singleton or cohort batch) and return
-/// its exact dispatch slot matching `finish_closed_program`'s `close_sort_lineages` order.
-pub fn validate_selected_test_link(link: blood.query.LinkInputs, t: SelectedTest) -> Option<ValidatedNativeCase> {
-    if link.request.target != t.target { return .None }
-    let index = ValidatedCohortIndex.from_link(link) ?? return .None
-    ValidatedCohortIndex.lookup_link(index, link, t)
-}
-
 /// Validated lineage-to-dispatch-slot index for a multi-test cohort (`ClosedBundle` or
 /// `LinkInputs`). Building it checks all cohort-wide invariants once in O(N) (non-empty `.Tests`,
 /// in-bounds `dispatch_unit` and `unit_by_id` membership for bundles, aligned `cones`/`cases`,
@@ -1727,18 +1748,25 @@ pub fn extract_fail_tag(detail: str) -> Option<u64> {
 /// The cursor proposes; the test itself decides. Even the first replay must
 /// consume the exact tape. A smaller failure at a *different* assert is not a
 /// witness for this one. A returned error has no such site, so keep its original.
-fn shrink_failure(mut out: TestObservation, t: SelectedTest, p: TestPolicy, m: compiler.BirModule, mut ix: blood.eval.TestIndex, budget: blood.eval.Budget, draws: Vec<u64>, kind: compiler.BirTrapKind, at: Option<(u32, Option<u32>)>, detail: str, want_sites: Vec<(u32, u32)>, move spans: Vec<std.tape.Span>) {
+priv fn shrink_failure(
+    mut out: TestObservation, t: SelectedTest, p: TestPolicy, m: compiler.BirModule,
+    mut ix: blood.eval.TestIndex, budget: blood.eval.Budget, draws: Vec<u64>,
+    kind: compiler.BirTrapKind, at: Option<(u32, Option<u32>)>, detail: str,
+    want_sites: Vec<(u32, u32)>, move spans: Vec<std.tape.Span>,
+) -> Option<blood.eval.TraceCapture> {
     let limit = if t.prop is .Some { p.prop_shrink_probes ?? p.shrink_probes } else { p.shrink_probes }
-    if p.source is .Replay || p.trace || draws.len() == 0 || limit == 0 { return }
-    let seed = out.seed ?? return
-    let .SeedRing { widths, .. } = t.abi.kind else { return }
-    let .Some((f, .Some(s))) = at else { return }
+    if p.source is .Replay || p.trace || draws.len() == 0 || limit == 0 { return .None }
+    let seed = out.seed ?? return .None
+    let .SeedRing { widths, .. } = t.abi.kind else { return .None }
+    let .Some((f, .Some(s))) = at else { return .None }
     let target_os = vm_target_os(t.target)
     let init_tape = std.Tape.replaying_strict(draws)
     init_tape.spans = spans
     let cursor = std.tape.ShrinkCursor.new(move init_tape, limit)
     out.probe_limit = limit
     let want_tag = extract_fail_tag(detail)
+    let best_detail: Option<str> = .None
+    let best_cap: Option<blood.eval.TraceCapture> = .None
     loop {
         let .Some(candidate) = std.tape.ShrinkCursor.next_candidate(mut cursor) else { break }
         let initial = out.probes == 0
@@ -1749,9 +1777,13 @@ fn shrink_failure(mut out: TestObservation, t: SelectedTest, p: TestPolicy, m: c
             let run = blood.eval.eval_test_case_sim_timed(m, mut ix, 0, args, seed, budget, target_os, mut cap, t.limit_ms)
             if run is .Finished { verdict: .Fail { kind: next, func, site, detail: next_detail, .. } } && compiler.trap_code(kind) == compiler.trap_code(next) && sim_drift(cap.tape) is .None {
                 if func == f && site == .Some(s) && extract_fail_tag(next_detail) == want_tag && cap.shrink_sites == want_sites {
-                    let used = cap.tape ?? candidate
+                    let used = std.mem.replace(mut cap.tape, .None) ?? candidate
                     used.rejected = false
                     let kept = std.tape.ShrinkCursor.record_tape(mut cursor, move used)
+                    if kept && !initial {
+                        best_detail = .Some(next_detail.clone())
+                        best_cap = .Some(move cap)
+                    }
                     if !kept && initial { break }
                     continue
                 }
@@ -1762,30 +1794,46 @@ fn shrink_failure(mut out: TestObservation, t: SelectedTest, p: TestPolicy, m: c
     }
     if std.tape.ShrinkCursor.stats(cursor).accepted > 0 {
         out.reduced = std.tape.replay_token(t.name, seed, std.tape.ShrinkCursor.best(cursor).draws)
+        if best_detail is .Some(d) { out.detail = sim_fail_detail(kind, d) }
+        return best_cap
     }
+    .None
 }
 
-fn observe_failure(mut out: TestObservation, t: SelectedTest, p: TestPolicy, m: compiler.BirModule, mut ix: blood.eval.TestIndex, budget: blood.eval.Budget, end: SimEnd, at: Option<(u32, Option<u32>)>, want_sites: Vec<(u32, u32)>, move spans: Vec<std.tape.Span> = []) {
+priv fn observe_failure(
+    mut out: TestObservation, t: SelectedTest, p: TestPolicy, m: compiler.BirModule,
+    mut ix: blood.eval.TestIndex, budget: blood.eval.Budget, end: SimEnd,
+    at: Option<(u32, Option<u32>)>, want_sites: Vec<(u32, u32)>,
+    move spans: Vec<std.tape.Span> = [],
+) -> Option<blood.eval.TraceCapture> {
     let run = SimRun { ran: out.ran, steps: out.steps, end: end.clone() }
     let a = sim_answer_on("vm", t.name, run)
     out.detail = a.detail
     match end {
-        .Clean => return
-        .Skipped { reason, .. } => { out.stop = .Skipped; out.detail = reason.clone(); return }
-        .Gap { .. } | .NoSeed => { out.stop = .Gap; out.seed = a.seed; return }
-        .Drift { .. } => { out.stop = .Drift; out.seed = a.seed; return }
+        .Clean => return .None
+        .Skipped { reason, .. } => {
+            out.stop = .Skipped; out.detail = reason.clone(); return .None
+        }
+        .Gap | .NoSeed => { out.stop = .Gap; out.seed = a.seed; return .None }
+        .Drift => { out.stop = .Drift; out.seed = a.seed; return .None }
         .Errored { tag, .. } => out.detail = vm_test_error_detail(t.name, tag, "")
         .Failed { .. } => ()
     }
     out.stop = .Failed
     observed_failure(mut out, t, a.seed ?? 0, GuardMode.Off, compiler.Sanitizer.None)
-    if end is .Failed { kind, draws, detail, .. } { shrink_failure(mut out, t, p, m, mut ix, budget, draws, kind, at, detail, want_sites, move spans) }
+    let shrunk_cap: Option<blood.eval.TraceCapture> =
+        if end is .Failed { kind, draws, detail, .. } {
+            shrink_failure(
+                mut out, t, p, m, mut ix, budget, draws, kind, at, detail, want_sites, move spans,
+            )
+        } else { .None }
     if !(t.abi.kind is .Single) {
         out.original = a.token
         let replay = if out.reduced != "" { sim_shell_arg(out.reduced) } else { sim_shell_arg(out.original) }
         out.rerun = "blood test --replay $replay --engine vm"
     }
     if p.trace { out.rerun.push(" --trace") }
+    shrunk_cap
 }
 
 /// Mutation and edge scoring use the same runner primitives as ordinary guided
@@ -2059,7 +2107,11 @@ priv fn observe_vm_cases_raw(
         } else {
             .None
         }
-        observe_failure(mut out, t, p, m, mut ix, budget, end, at, want_sites, move spans)
+        if observe_failure(
+            mut out, t, p, m, mut ix, budget, end, at, want_sites, move spans,
+        ) is .Some(shrunk_cap) {
+            attach = if shrunk_cap.frames.len() > 0 { .Some(shrunk_cap) } else { .None }
+        }
         return VmObserveOut { captured: attach, error_tag }
     }
     if out.ran == 0 {

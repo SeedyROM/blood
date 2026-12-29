@@ -669,12 +669,6 @@ priv fn bench_loop_once(g: Cfg, layout: TempLayout, env: WriteEnv) -> compiler.B
     emit_bir(e, p)?
 }
 
-priv fn bench_digest(bytes: Vec<u8>) -> u64 {
-    let h: u64 = 14695981039346656037
-    for b in bytes { h = (h ^ b.to_u64()).wrapping_mul(1099511628211u64) }
-    h
-}
-
 /// A many-block loop graph plans and emits to the same packed function: the digest is the
 /// function's wire bytes, so a plan change that reaches emission fails here.
 test "a 46-block loop graph plans and emits to the same packed function" {
@@ -683,7 +677,7 @@ test "a 46-block loop graph plans and emits to the same packed function" {
     let env = writer_fixture().env.clone()
     let first = bench_loop_once(g, layout, env)?
     assert first.blocks.len() == g.blocks.rows.len()
-    assert bench_digest(compiler.pack_function(first, Option.None)) == 1920746147942528228
+    assert std.hash.fnv1a(compiler.pack_function(first, .None)) == 1920746147942528228
     for k in 0..20 { assert (bench_loop_once(g, layout, env)?).blocks.len() == first.blocks.len() }
 }
 
@@ -4281,6 +4275,22 @@ test "write_intrinsic emits LaneOp for SimdUsdot and SimdCompress and rejects wr
         let out_bad: Vec<compiler.BirInst> = []
         assert try {
             write_intrinsic(IntrinsicCtx { env: fx.env, g: fx.graph, plan: fx.plan, oi, dst: 3u32, args: bad, type_args: no_targs, regs: fb_regs, origin: orig }, .SimdFromBitmask, mut memo, mut out_bad)?
+            false
+        } catch { WriteGap.Shape => true, _ => ? }
+        assert out_bad.len() == 0
+    }
+
+    let bc_regs: Vec<u32> = [u8_ty, u8_ty, u8_ty, vec_ty]
+    let out_bc: Vec<compiler.BirInst> = []
+    write_intrinsic(IntrinsicCtx { env: fx.env, g: fx.graph, plan: fx.plan, oi, dst: 3u32, args: fb_args1, type_args: no_targs, regs: bc_regs, origin: orig }, .SimdBitcast, mut memo, mut out_bc)?
+    assert out_bc.len() == 1 && out_bc[0].origin == orig && out_bc[0].ownership is .None
+    assert out_bc[0].op is .LaneOp { dst: .Some(3u32), ty: dt_b, kind: .Bitcast, args: ba, place: .None, bounds: .Proved } && dt_b == vec_ty && ba == [0u32]
+    let bc_args0: Vec<Arg> = []
+    let bc_args2: Vec<Arg> = [a0, a1]
+    for bad in [bc_args0, bc_args2] {
+        let out_bad: Vec<compiler.BirInst> = []
+        assert try {
+            write_intrinsic(IntrinsicCtx { env: fx.env, g: fx.graph, plan: fx.plan, oi, dst: 3u32, args: bad, type_args: no_targs, regs: bc_regs, origin: orig }, .SimdBitcast, mut memo, mut out_bad)?
             false
         } catch { WriteGap.Shape => true, _ => ? }
         assert out_bad.len() == 0

@@ -24,7 +24,6 @@ pub fn std.hash.Blake3.new() -> std.hash.Blake3 { std.hash.Blake3 { state: 0 } }
 pub fn std.hash.Blake3.derive_key(ctx: str) -> std.hash.Blake3 { std.hash.Blake3 { state: 0 } }
 pub fn std.hash.Blake3.derive_key_from_cv(cv: [u32; 8]) -> std.hash.Blake3 { std.hash.Blake3 { state: 0 } }
 pub fn std.hash.Blake3.update(mut h: std.hash.Blake3, data: [u8]) {}
-pub fn std.hash.Blake3.push_subtree_cv(mut h: std.hash.Blake3, cv: [u32; 8], shift: u64) {}
 pub fn std.hash.Blake3.finish(h: std.hash.Blake3) -> [u8; 32] { [0; 32] }
 pub fn std.hash.Blake3.finish_into(h: std.hash.Blake3, mut out: [u8]) {}
 pub fn std.hash.blake3(data: [u8]) -> [u8; 32] { [0; 32] }
@@ -44,6 +43,7 @@ pub struct blood.Hash { pub a: u64 }
 pub fn blood.zero_hash() -> blood.Hash { blood.Hash { a: 0 } }
 pub fn blood.digest(domain: str, bytes: [u8]) -> blood.Hash { blood.Hash { a: 1 } }
 pub fn blood.digest_from_cv(cv: [u32; 8], bytes: [u8]) -> blood.Hash { blood.Hash { a: 1 } }
+pub fn blood.Hash.from_blake3_tiles(cvs: [[u32; 8]], shift: u64, tail: [u8]) -> std.Option<blood.Hash> { std.Option.None }
 pub fn blood.hash_to_bytes(h: blood.Hash) -> [u8; 32] { [0; 32] }
 pub fn blood.Hash.hex(h: blood.Hash) -> str { "" }
 pub fn blood.store_v2.envelope(tag: str, raw: [u8]) -> std.Vec<u8> { std.Vec<u8> { count: 0 } }
@@ -682,10 +682,10 @@ test "cache_key_raw_blake3 flags raw BLAKE3 calls and references outside exempt 
     let raw_ref = cache_key_draft_subject("pub fn f() { let _g = std.hash.blake3; let _h = std.hash.Blake3.new() }", "compiler/demo.blood")?
     assert cache_key_count(raw_ref, .CacheKeyRawBlake3) == 2
     let raw_methods = cache_key_checked_subject(
-        "pub fn f(mut h: std.hash.Blake3, raw: [u8], cv: [u32; 8], mut out: [u8]) {\n    h.update(raw)\n    h.push_subtree_cv(cv, 0)\n    let _a = h.finish()\n    h.finish_into(mut out)\n    let _t = std.hash.blake3_tag(cv, 0, 0, 0, 0)\n    let _d = std.hash.blake3_derive_key_from_cv(cv, raw)\n}",
+        "pub fn f(mut h: std.hash.Blake3, raw: [u8], cv: [u32; 8], mut out: [u8]) {\n    h.update(raw)\n    let _a = h.finish()\n    h.finish_into(mut out)\n    let _t = std.hash.blake3_tag(cv, 0, 0, 0, 0)\n    let _d = std.hash.blake3_derive_key_from_cv(cv, raw)\n}",
         "compiler/demo.blood",
     )?
-    assert cache_key_count(raw_methods, .CacheKeyRawBlake3) == 6
+    assert cache_key_count(raw_methods, .CacheKeyRawBlake3) == 5
     let raw_methods_owner = LintSubject { path: "compiler/ir/hash.blood", ..raw_methods }
     assert cache_key_count(raw_methods_owner, .CacheKeyRawBlake3) == 0
     let derive_cv = cache_key_checked_subject(
@@ -921,6 +921,7 @@ test "cache-key hash callees, pack_u8 writers, and bounded is_some_cond walk" {
         "blood_core.path_id",
         "blood_core.content_hash",
         "blood_core.Snapshot.id",
+        "blood.Hash.from_blake3_tiles",
         "blood.ChunkHasher.new",
         "blood.ChunkHasher.digest",
         "blood.ingest.ChunkAuth.new",
@@ -941,6 +942,14 @@ test "cache-key hash callees, pack_u8 writers, and bounded is_some_cond walk" {
     assert !is_domain_arg_callee_name("blood.ChunkHasher.digest")
     assert is_digest_bytes_call_name("blood.ChunkHasher.digest")
     assert !is_digest_bytes_call_name("blood.ChunkHasher.new")
+    assert is_raw_blake3_name("blood.Hash.from_blake3_tiles")
+    assert !is_domain_arg_callee_name("blood.Hash.from_blake3_tiles")
+    assert !is_digest_bytes_call_name("blood.Hash.from_blake3_tiles")
+    let tiles_raw = cache_key_checked_subject(
+        "pub fn f(cvs: [[u32; 8]], tail: [u8]) -> std.Option<blood.Hash> { blood.Hash.from_blake3_tiles(cvs, 10, tail) }",
+        "compiler/demo.blood",
+    )?
+    assert cache_key_count(tiles_raw, .CacheKeyRawBlake3) == 1
     assert is_hash_callee_name(blood.ingest.vis_private_key("compiler/ir/hash.blood", "blood.digest_from_cv"))
     assert is_hash_callee_name(blood.ingest.vis_private_key("pkg/core/cache.blood", "blood_core.streamed_facet_digest"))
     assert !is_hash_callee_name("blood.store_v2.payload")

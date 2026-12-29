@@ -10,11 +10,6 @@ priv const RELEASE_DIFF_USAGE: str = "usage: blood-dev release-diff --old OLD --
 
 priv const DRAFT_TAR_CHUNK_BYTES: u64 = 65_536u64
 priv const DRAFT_TAR_MAX_ENTRIES: u64 = 65_536u64
-priv const DRAFT_VERSION_NAMES: [str; 3] = [
-    "BLOOD_VERSION_MAJOR",
-    "BLOOD_VERSION_MINOR",
-    "BLOOD_VERSION_PATCH",
-]
 
 /// The identity of one signature line: `kind name`, or the whole line for an `impl`.
 pub fn sig_line_key(line: str) -> str {
@@ -193,6 +188,104 @@ priv fn draft_render_api_breaking(diff: SigDiff) -> str {
     out
 }
 
+priv struct EnumVariantDiff {
+    priv enum_name: str,
+    priv added: Vec<str>,
+    priv removed: Vec<str>,
+}
+
+/// Extracts sorted, deduplicated variant names from one trimmed, comment-free `gen-std-sig` `enum`
+/// signature line (comma-separated or space-joined multi-line body) in one linear pass. Returns
+/// `.None` on missing, unclosed, or unexpected tokens (reusing [[sig_body_brace]] and
+/// [[sig_delim_close_at]]).
+priv fn draft_enum_variants(sig_line: str) -> Option<Vec<str>> {
+    let b: [u8] = sig_line
+    let .Body(open_idx) = sig_body_brace(sig_line) else { return .None }
+    let .Some(body_end) = sig_brace_close_at(sig_line, open_idx) else { return .None }
+    if body_end + 1u64 != b.len() { return .None }
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    let i: u64 = open_idx + 1u64
+    while i < body_end {
+        while i < body_end && (sig_ws(b[i]) || b[i] == ',') { i += 1u64 }
+        if i >= body_end { break }
+        let c: u8 = b[i]
+        if c == '@' {
+            i += 1u64
+            while i < body_end && (kz_isword(b[i]) || b[i] == '.' || b[i] == '#') { i += 1u64 }
+            while i < body_end && sig_ws(b[i]) { i += 1u64 }
+            if i < body_end && b[i] == '(' {
+                let .Some(close) = sig_delim_close_at(sig_line, i, '(', ')') else { return .None }
+                if close >= body_end { return .None }
+                i = close + 1u64
+            }
+            continue
+        }
+        if !kz_is_ident_start(c) { return .None }
+        let vstart: u64 = i
+        if c == 'r' && i + 1u64 < body_end && b[i + 1u64] == '#' {
+            i += 2u64
+            if i >= body_end || !kz_is_ident_start(b[i]) { return .None }
+        }
+        while i < body_end && kz_isword(b[i]) { i += 1u64 }
+        let name: str = sig_line[vstart..i].clone()
+        while i < body_end && sig_ws(b[i]) { i += 1u64 }
+        // Skip explicit variant visibility (`pub A`, `priv B(u64)`); `r#pub` stays a variant name.
+        if (name == "pub" || name == "priv") && i < body_end && kz_is_ident_start(b[i]) { continue }
+        if name == "priv" { return .None }
+        let _ = seen.insert(name)
+        if i < body_end && (b[i] == '(' || b[i] == '{') {
+            let close_ch: u8 = if b[i] == '(' { ')' } else { '}' }
+            let .Some(close) = sig_delim_close_at(sig_line, i, b[i], close_ch) else { return .None }
+            if close >= body_end { return .None }
+            i = close + 1u64
+        }
+    }
+    .Some(seen.to_vec_cloned())
+}
+
+priv fn draft_enum_variant_diff(old_line: str, new_line: str) -> Option<EnumVariantDiff> {
+    let old_key: str = sig_line_key(old_line)
+    let new_key: str = sig_line_key(new_line)
+    if !old_key.starts_with("enum ") || !new_key.starts_with("enum ") { return .None }
+    let enum_name: str = new_key[5u64..new_key.len].clone()
+    let .Some(old_vs) = draft_enum_variants(old_line) else { return .None }
+    let .Some(new_vs) = draft_enum_variants(new_line) else { return .None }
+    let removed: Vec<str> = []
+    let added: Vec<str> = []
+    let oi: u64 = 0u64
+    let ni: u64 = 0u64
+    while oi < old_vs.len() && ni < new_vs.len() {
+        match std.text.cmp(old_vs[oi], new_vs[ni]) {
+            .Less => { removed.push(old_vs[oi].clone()); oi += 1u64 },
+            .Greater => { added.push(new_vs[ni].clone()); ni += 1u64 },
+            .Equal => { oi += 1u64; ni += 1u64 },
+        }
+    }
+    while oi < old_vs.len() { removed.push(old_vs[oi].clone()); oi += 1u64 }
+    while ni < new_vs.len() { added.push(new_vs[ni].clone()); ni += 1u64 }
+    .Some(EnumVariantDiff { enum_name, added, removed })
+}
+
+/// Returns advisory lines listing added or removed variants on changed `pub enum`s so the release
+/// author checks `migration_rel`. Does not parse `migration_rel`: `bdev` is standalone without
+/// `compiler/`, and `compiler/rewrite/migration.blood` (`Migration.parse`) owns the migration format.
+priv fn draft_render_enum_migration_advisory(diff: SigDiff, migration_rel: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for pair in diff.changed {
+        let .Some(vd) = draft_enum_variant_diff(pair.0, pair.1) else { continue }
+        if vd.added.len() == 0u64 && vd.removed.len() == 0u64 { continue }
+        let delta: str = if vd.removed.len() > 0u64 && vd.added.len() > 0u64 {
+            "removed [${std.text.join(vd.removed, ", ")}], added [${std.text.join(vd.added, ", ")}] (possible rename or split)"
+        } else if vd.added.len() > 0u64 {
+            "added [${std.text.join(vd.added, ", ")}] (check for variant split or wildcard match)"
+        } else {
+            "removed [${std.text.join(vd.removed, ", ")}]"
+        }
+        out.push("${vd.enum_name} ${delta}; verify .Note in ${migration_rel}")
+    }
+    out
+}
+
 /// A rendered `api-diff` between the baseline and candidate signature texts.
 pub fn diff_signatures(old_texts: [str], new_texts: [str]) -> str {
     diff_render_signatures(diff_compute_signatures(old_texts, new_texts))
@@ -285,63 +378,6 @@ pub fn run_release_diff(old_paths: [str], new_paths: [str], out_path: Option<str
         },
         .None => sig_write_out(rendered) ?? 0u8,
     }
-}
-
-/// Parses `BLOOD_VERSION_MAJOR`, `BLOOD_VERSION_MINOR`, and `BLOOD_VERSION_PATCH` from
-/// `compiler/ir/version.blood`, requiring exactly one `pub const ...: u16 = <0..65535>u16`
-/// declaration for each part.
-priv fn draft_parse_blood_version(text: str) -> Result<str, str> {
-    let parts: [Option<u64>; 3] = [.None, .None, .None]
-    for raw in std.text.lines(text) {
-        let tokens: Vec<str> = std.text.split_whitespace(raw)
-        if tokens.len() < 3u64 || tokens[0u64] != "pub" || tokens[1u64] != "const" {
-            continue
-        }
-        let raw_name: str = tokens[2u64]
-        let colon_idx: Option<u64> = std.bytes.find_byte_opt(raw_name, ':')
-        let ident: str = match colon_idx {
-            .Some(idx) => raw_name[0u64..idx].clone(),
-            .None => raw_name.clone(),
-        }
-        let found: Option<u64> = .None
-        for i in 0u64..3u64 {
-            if ident == DRAFT_VERSION_NAMES[i] {
-                found = .Some(i)
-                break
-            }
-        }
-        let .Some(slot) = found else { continue }
-        let name: str = DRAFT_VERSION_NAMES[slot]
-        let exact_name_colon: bool = match colon_idx {
-            .Some(idx) => idx + 1u64 == raw_name.len(),
-            .None => false,
-        }
-        if !exact_name_colon || tokens.len() < 6u64 || tokens[3u64] != "u16" || tokens[4u64] != "=" {
-            return .Err("malformed ${name} declaration")
-        }
-        if tokens.len() > 6u64 && !tokens[6u64].starts_with("//") {
-            return .Err("unexpected trailing token in ${name}")
-        }
-        let val_tok: str = tokens[5u64]
-        if !val_tok.ends_with("u16") {
-            return .Err("${name} must have a u16 suffix ('${val_tok}')")
-        }
-        let digits: str = val_tok[0u64..val_tok.len() - 3u64].clone()
-        let num: u64 = match ci_parse_u64(digits) {
-            .Ok(v) if v <= 65_535u64 => v,
-            .Ok(_) | .Err(_) => return .Err("invalid ${name} value '${val_tok}'"),
-        }
-        if parts[slot] is .Some(_) { return .Err("duplicate ${name} declaration") }
-        parts[slot] = .Some(num)
-    }
-    let vals: [u64; 3] = [0u64, 0u64, 0u64]
-    for i in 0u64..3u64 {
-        let .Some(v) = parts[i] else {
-            return .Err("compiler/ir/version.blood must declare ${DRAFT_VERSION_NAMES[i]}")
-        }
-        vals[i] = v
-    }
-    .Ok("${vals[0u64]}.${vals[1u64]}.${vals[2u64]}")
 }
 
 /// Extracts `Breaking:` lines from NUL-delimited `git log -z --format=%h%n%B` bytes as
@@ -608,15 +644,6 @@ priv fn draft_read_version_text(repo: str) -> Result<str, str> needs { std.sys.F
     }
 }
 
-/// Returns true iff `tag` is a canonical final release tag `v<major>.<minor>.<patch>`
-/// (no prerelease/build suffix and no leading zeros), reusing `binfmt.parse_version`.
-priv fn draft_is_final_release_tag(tag: str) -> bool {
-    let .Some(ver) = (try std.text.strip_prefix(tag, "v")).ok() else { return false }
-    let .Some(parts) = binfmt.parse_version(ver) else { return false }
-    if parts.len() != 3u64 { return false }
-    "${parts[0u64]}.${parts[1u64]}.${parts[2u64]}" == ver
-}
-
 priv fn draft_run_inner(
     from_opt: Option<str>,
     root_opt: Option<str>,
@@ -626,7 +653,8 @@ priv fn draft_run_inner(
         std.sys.IoError { kind, path } => fail DraftError { msg: "cannot resolve root '${path}': ${kind}" },
     }
     let vtext: str = draft_ok(draft_read_version_text(repo))?
-    let version: str = draft_ok(draft_parse_blood_version(vtext))?
+    let cur_ver: ReleaseVersion = draft_ok(parse_compiler_version(vtext))?
+    let version: str = release_version_text(cur_ver)
 
     let git_env: Vec<str> = ci_git_isolated_env()
     let from_tag: str = match from_opt {
@@ -634,21 +662,12 @@ priv fn draft_run_inner(
         .None => {
             let tags_raw: str = draft_ok(draft_git_ok(
                 repo,
-                ["-c", "versionsort.suffix=-", "tag", "-l", "v*", "--sort=-v:refname"],
+                ["tag", "-l", "v*"],
                 git_env.view_of(),
                 "cannot list git tags",
             ))?
-            let cur_tag: str = "v${version}"
-            let picked: Option<str> = .None
-            for raw in std.text.lines(tags_raw) {
-                let candidate: str = std.text.trim(raw)
-                if candidate != cur_tag && draft_is_final_release_tag(candidate) {
-                    picked = .Some(candidate)
-                    break
-                }
-            }
-            let .Some(tag) = picked else {
-                fail DraftError { msg: "no final v<major>.<minor>.<patch> tag other than ${cur_tag} found; pass --from TAG" }
+            let .Some(tag) = pick_prev_release_tag(tags_raw, cur_ver) else {
+                fail DraftError { msg: "no final v<major>.<minor>.<patch> tag below v${version} found; pass --from TAG" }
             }
             tag
         },
@@ -760,6 +779,10 @@ priv fn draft_run_inner(
     summary.push("  api diff: ${api_diff_path}\n")
     summary.push("  commits:  ${commits_path} (${draft_count_lines(commits_raw)} lines)\n")
     summary.push("  breaking: ${breaking_path} (${draft_count_lines(breaking)} lines)\n")
+    let mig_rel: str = "releases/migrations/to-${version}.blood"
+    for adv in draft_render_enum_migration_advisory(sig_diff, mig_rel) {
+        summary.push("  migration advisory: ${adv}\n")
+    }
     summary.push("  next: blood-dev release-diff --check releases/pending/v${version}.md\n")
 
     if sig_write_out(summary) is .Some(rc) {

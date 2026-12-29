@@ -266,6 +266,7 @@ priv fn flow_plan_op_active(
         blood.cfg.Op.Call { dst, callee, args, .. } => {
             if w == 0 { return false }
             if oi < loans.join_jobs.len() && loans.join_jobs[oi] is .Some { return true }
+            if oi < oracle.op_exits_scope.len() && oracle.op_exits_scope[oi] { return true }
             let rown = d.type_own[blood.Ordinal.index(g.temps.rows[blood.Ordinal.index(dst)])]
             if rown.is_cancel_token || rown.is_task || callee is blood.Callee.Local { return true }
             let si = oracle_sig_idx(oracle, oi)
@@ -279,7 +280,10 @@ priv fn flow_plan_op_active(
         }
         blood.cfg.Op.Intrinsic { row, .. } => {
             if w == 0 { return false }
-            if flow_borrowing_intrinsic(row) || row is blood.intrinsics.IntrinsicId.SliceSplitAtMut || row is blood.intrinsics.IntrinsicId.BufPush || row is blood.intrinsics.IntrinsicId.BufPushWithinCap || row is blood.intrinsics.IntrinsicId.BufSet || row is blood.intrinsics.IntrinsicId.BufCopyBytes || row is blood.intrinsics.IntrinsicId.AtomicIntoInner { return true }
+            if flow_borrowing_intrinsic(row)
+                || row is .SliceSplitAtMut | .BufPush | .BufPushWithinCap | .BufSet | .BufCopyBytes
+                    | .AtomicIntoInner | .ForkSeal
+            { return true }
             oracle_sig_idx(oracle, oi) != std.u32.MAX
         }
         _ => false

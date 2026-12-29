@@ -333,7 +333,7 @@ priv fn native_prepare_cc(
     target: blood.drive_core.Target,
 ) -> str needs { std.os.Libc } fails { NativeFault } {
     native_spec_gate(spec)?
-    let eff_cc = blood.drive_core.cc_resolve_for_target(cc_path, target)
+    let eff_cc = native_cc_for_spec(spec, blood.drive_core.cc_resolve_for_target(cc_path, target), target)
     if target.is_wasm() && blood.drive_core.check_cc_supports_target(emit_toolchain_cache_dir(), eff_cc, target) is .Some(diag) {
         fail .Cc { at: "compile ${target.triple()}", exit: 2, stderr: diag }
     }

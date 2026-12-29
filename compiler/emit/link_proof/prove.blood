@@ -218,6 +218,8 @@ priv fn lp_preflight(
         // Only flags the shared `c_flags` allowlist admits earn a proof: one list decides what a
         // manifest may write and what a warm build may trust.
         if native_spec_refused(eff_spec) is .Some(_) { return .None }
+        // A proof pins one driver for the C objects and the link, so a C23 build that needs two has none.
+        if native_cc_for_spec(eff_spec, eff_cc, parsed_target) != eff_cc { return .None }
         .Some(NativePlan.for_spec(eff_spec, objs_dir, eff_cc, tcc, target_flag, purpose))
     } else {
         .None

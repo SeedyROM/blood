@@ -156,7 +156,7 @@ git clone https://github.com/anomalyco/blood && cd blood
 blood run ui.checklist.main
 ```
 
-On macOS, `ui` needs Xcode Command Line Tools 16.3 or newer. On Linux, it needs Clang 19 or newer, a Vulkan driver, `wgpu-native` v29 in `/usr/local`, and the development packages for Wayland, XCB, xkbcommon, FreeType, HarfBuzz and Fontconfig. Browser apps use the separate [`ui.web`](pkg/ui/web/) package.
+On macOS, `ui` needs Xcode Command Line Tools 16.3 or newer, or older tools with Homebrew LLVM 19 or newer. On Linux, it needs Clang 19 or newer, a Vulkan driver, `wgpu-native` v29 in `/usr/local`, and the development packages for Wayland, XCB, xkbcommon, FreeType, HarfBuzz and Fontconfig. Browser apps use the separate [`ui.web`](pkg/ui/web/) package.
 
 ### SQL
 

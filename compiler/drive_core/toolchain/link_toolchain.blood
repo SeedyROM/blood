@@ -1695,6 +1695,32 @@ pub fn probe_clang_major(cc_prog: str) -> Option<u64> needs { std.os.Libc } {
     clang_version_major("${out.stdout}\n${out.stderr}")
 }
 
+/// `<cc_prog> --version` output, uncached, or `.None` when it cannot run.
+pub fn clang_version_banner(cc_prog: str) -> Option<str> needs { std.os.Libc } {
+    let .Some(out) = run_tool_version(cc_prog) else { return .None }
+    .Some("${out.stdout}\n${out.stderr}")
+}
+
+/// Installed Clangs on macOS besides the default `clang`: the newest `clang-NN` on `path`, then
+/// Homebrew's current LLVM, then its versioned kegs from newest to [[MIN_CLANG_MAJOR]].
+pub fn macos_other_clangs(path: str) -> Vec<str> needs { std.os.Libc } {
+    let out: Vec<str> = []
+    if newest_versioned_clang(path) is .Some(cc) { out.push(cc) }
+    let kegs: Vec<str> = ["llvm"]
+    let major = HOST_LLVM_MAX_MAJOR
+    while major >= MIN_CLANG_MAJOR {
+        kegs.push("llvm@$major")
+        major -= 1
+    }
+    for keg in kegs {
+        for prefix in ["/opt/homebrew", "/usr/local"] {
+            let cc = "$prefix/opt/$keg/bin/clang"
+            if host_tool_candidate_executable(cc, .Posix) { out.push(cc) }
+        }
+    }
+    out
+}
+
 /// Whether `path` is absolute (fully qualified on Windows) under `style`.
 priv fn link_path_is_abs_for(path: str, style: PathStyle) -> bool {
     match style {
@@ -1999,9 +2025,22 @@ pub fn diagnose_cc_failure(cc_prog: str, target: Option<Target>, stderr: str, sp
         }
         CcFailure.Exit { stderr: stderr.clone(), clang_major, lld_major, target, resolved_cc, cc_is_apple }
     }
-    cc_prereq_hint_for(
+    let hint = cc_prereq_hint_for(
         cc_prog, std.os.target(), .Some(physical_host_target().arch()), failure,
-    )
+    ) ?? return .None
+    .Some(hint_with_installed_clang(hint))
+}
+
+/// `hint` with its example `BLOOD_CC` path replaced by a new enough Clang already installed on macOS.
+priv fn hint_with_installed_clang(hint: str) -> str needs { std.os.Libc } {
+    let example = "BLOOD_CC=${clang_env_example(.MacOs)}`"
+    if !std.os.macos() || !hint.contains(example) { return hint.clone() }
+    for cc in macos_other_clangs(env_text("PATH")) {
+        if (probe_clang_major(cc) ?? 0) >= MIN_CLANG_MAJOR {
+            return std.text.replace(hint, example, "BLOOD_CC=$cc` (already installed)")
+        }
+    }
+    hint.clone()
 }
 
 /// Subdirectory beneath the per-user cache root holding toolchain probe caches.

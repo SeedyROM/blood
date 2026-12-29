@@ -1,0 +1,78 @@
+namespace blood.emit;
+
+priv const LLVM_18: str = "Homebrew clang version 18.1.8\nTarget: x86_64-apple-darwin22.5.0\n"
+priv const LLVM_19: str = "Homebrew clang version 19.1.0\nTarget: x86_64-apple-darwin22.5.0\n"
+priv const APPLE_16: str = "Apple clang version 16.0.0 (clang-1600.0.26.6)\nTarget: arm64-apple-darwin24.0.0\n"
+priv const APPLE_17: str = "Apple clang version 17.0.0 (clang-1700.0.13.3)\nTarget: arm64-apple-darwin24.0.0\n"
+
+priv fn c23_spec(flag: str) -> NativeLinkSpec {
+    NativeLinkSpec {
+        c_sources: ["a.c"],
+        units: [blood.drive_core.NativeUnitGroup { pkg: "p", sources: ["a.c"], c_flags: [flag.clone()] }],
+    }
+}
+
+priv fn c23_fake_clang(dir: str, name: str, banner: str) -> str needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno, std.sys.IoError } {
+    let p = blood.drive_core.path_join_sep(dir, name)
+    std.sys.write_text(p, "#!/bin/sh\necho '$banner'\n")?
+    let fd = std.os.open(p.clone(), std.os.O_RDONLY, 0u32)?
+    defer { std.os.close_quiet(move fd) }
+    std.os.fchmod(fd.raw, 493u32)?
+    p
+}
+
+test "C23 support follows LLVM's and Apple's separate version numbers" {
+    assert clang_banner_has_c23(LLVM_18) == .Some(false)
+    assert clang_banner_has_c23(LLVM_19) == .Some(true)
+    assert clang_banner_has_c23(APPLE_16) == .Some(false)
+    assert clang_banner_has_c23(APPLE_17) == .Some(true)
+    assert clang_banner_has_c23("gcc (GCC) 14.2.0\n") is .None
+    assert clang_banner_has_c23("") is .None
+}
+
+test "only packages with C sources that ask for C23 want a newer Clang" {
+    assert native_spec_wants_c23(c23_spec("-std=c23"))
+    assert native_spec_wants_c23(c23_spec("-std=gnu23"))
+    assert !native_spec_wants_c23(c23_spec("-std=c17"))
+    assert !native_spec_wants_c23(c23_spec("-DSTD=c23"))
+    assert !native_spec_wants_c23(NativeLinkSpec { c_flags: ["-std=c23"] })
+}
+
+test "C23 sources skip a default Clang that is too old, and never override BLOOD_CC or a chosen path" {
+    if std.os.target_os() != 1u8 { return }
+    provide { std.os.Libc, std.sys.FsSys, std.sys.SystemFs } {
+        let dir = blood.drive_core.scratch_work_dir("c23-clang")?
+        defer { std.os.remove_all(dir) ?? () }
+        let saved_cc = blood.drive_core.env_text("BLOOD_CC")
+        let saved_path = blood.drive_core.env_text("PATH")
+        defer {
+            blood.drive_core.host_setenv("PATH", saved_path)
+            if saved_cc == "" { blood.drive_core.host_unsetenv("BLOOD_CC") } else { blood.drive_core.host_setenv("BLOOD_CC", saved_cc) }
+        }
+        let old = c23_fake_clang(dir, "clang", "Homebrew clang version 16.0.6")?
+        let _ = c23_fake_clang(dir, "clang-20", "Homebrew clang version 20.1.7")?
+        blood.drive_core.host_unsetenv("BLOOD_CC")
+        blood.drive_core.host_setenv("PATH", dir)
+        let mac = blood.drive_core.Target.parse_or_host("x86_64-apple-darwin")?
+        let linux = blood.drive_core.Target.parse_or_host("x86_64-unknown-linux-gnu")?
+
+        assert native_cc_for_spec(c23_spec("-std=c23"), "clang", mac) == "clang-20"
+        assert native_cc_for_spec(c23_spec("-std=c17"), "clang", mac) == "clang"
+        assert native_cc_for_spec(c23_spec("-std=c23"), "clang", linux) == "clang"
+        assert native_cc_for_spec(c23_spec("-std=c23"), old, mac) == old
+
+        blood.drive_core.host_setenv("BLOOD_CC", "clang")
+        assert native_cc_for_spec(c23_spec("-std=c23"), "clang", mac) == "clang"
+        blood.drive_core.host_unsetenv("BLOOD_CC")
+
+        let hinted = native_c23_hint(old, ["-std=c23"], "error: invalid value\n")
+        assert hinted.starts_with("error: invalid value\nhint: ") && hinted.contains("found Clang 16")
+        assert hinted.contains("needs Clang 19+ or Apple Clang 17+")
+        assert native_c23_hint(old, ["-std=c17"], "error: x") == "error: x"
+        assert native_c23_hint("clang-20", ["-std=c23"], "error: x") == "error: x"
+
+        // A default Clang that already handles C23 stays the choice.
+        let _ = c23_fake_clang(dir, "clang", "Homebrew clang version 19.1.0")?
+        assert native_cc_for_spec(c23_spec("-std=c23"), "clang", mac) == "clang"
+    }
+}

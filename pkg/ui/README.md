@@ -67,7 +67,7 @@ Your program needs these to build and open a window:
 
 | Platform | Needs |
 |---|---|
-| macOS | Xcode Command Line Tools 16.3 or newer |
+| macOS | Xcode Command Line Tools 16.3 or newer, or older tools with Homebrew LLVM 19 or newer (`brew install llvm`) |
 | Linux | Clang 19 or newer, a Vulkan driver, `wgpu-native` v29, and the development packages for Wayland, XCB, xkbcommon, FreeType, HarfBuzz and Fontconfig |
 | Windows | Experimental. `ui` uses Win32, Direct3D 12 and DirectWrite. See the [Windows guide](../../docs/windows-bootstrap.md). |
 

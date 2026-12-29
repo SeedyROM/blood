@@ -1,0 +1,69 @@
+/// Picking a Clang new enough for package C sources that ask for C23.
+namespace blood.emit;
+
+/// First LLVM Clang major with C23 as packages use it: `-std=c23` (18) and `#embed` (19).
+priv const C23_CLANG_MAJOR: u64 = 19
+
+/// First Apple Clang major with the same support (Xcode 16.3). Apple numbers its releases separately.
+priv const C23_APPLE_CLANG_MAJOR: u64 = 17
+
+/// Whether `flags` ask for C23.
+priv fn native_flags_want_c23(flags: [str]) -> bool {
+    for f in flags {
+        if f == "-std=c23" || f == "-std=gnu23" { return true }
+    }
+    false
+}
+
+/// Whether any package in `spec` asks for C23.
+priv fn native_spec_wants_c23(spec: NativeLinkSpec) -> bool {
+    if spec.c_sources.len() == 0 { return false }
+    if native_flags_want_c23(spec.c_flags) { return true }
+    for u in spec.units {
+        if native_flags_want_c23(u.c_flags) { return true }
+    }
+    false
+}
+
+/// Whether the Clang behind a `--version` banner handles C23, or `.None` when the banner names no Clang.
+priv fn clang_banner_has_c23(banner: str) -> Option<bool> {
+    let .Some(major) = blood.drive_core.clang_version_major(banner) else { return .None }
+    let .Some(apple) = blood.drive_core.clang_version_is_apple(banner) else { return .None }
+    .Some(major >= if apple { C23_APPLE_CLANG_MAJOR } else { C23_CLANG_MAJOR })
+}
+
+/// Whether `cc_path` is the default Clang rather than one the caller chose.
+priv fn native_cc_is_default(cc_path: str) -> bool {
+    cc_path == "clang" || cc_path == "/usr/bin/clang"
+}
+
+/// The driver for `spec`'s C sources. This is `cc_path`, except for a macOS build of C23 sources whose
+/// default Clang is known to be too old: then it is the newest installed Clang that handles C23, if any.
+/// `BLOOD_CC` and explicit paths always win. Blood objects and the link keep `cc_path`, and each C
+/// object's key already names the driver that compiled it.
+priv fn native_cc_for_spec(spec: NativeLinkSpec, cc_path: str, target: blood.drive_core.Target) -> str needs { std.os.Libc } {
+    if !std.os.macos() || cc_macos_triple_prefix(target) is .None { return cc_path.clone() }
+    if !native_cc_is_default(cc_path) || !native_spec_wants_c23(spec) { return cc_path.clone() }
+    if blood.drive_core.env_text("BLOOD_CC") != "" { return cc_path.clone() }
+    let .Some((_, banner, _)) = (try probe_cc_version(emit_toolchain_cache_dir(), cc_path)).ok() else {
+        return cc_path.clone()
+    }
+    if !(clang_banner_has_c23(banner) is .Some(false)) { return cc_path.clone() }
+    for cand in blood.drive_core.macos_other_clangs(blood.drive_core.env_text("PATH")) {
+        let .Some(found) = blood.drive_core.clang_version_banner(cand) else { continue }
+        if clang_banner_has_c23(found) is .Some(true) { return cand.clone() }
+    }
+    cc_path.clone()
+}
+
+/// `stderr` from a failed C compile, plus the Clang version C23 needs when `cc_path` is older than that.
+/// Called only on error paths, because it runs `cc_path --version`.
+priv fn native_c23_hint(cc_path: str, flags: [str], stderr: str) -> str needs { std.os.Libc } {
+    if !native_flags_want_c23(flags) { return stderr.clone() }
+    let .Some(banner) = blood.drive_core.clang_version_banner(cc_path) else { return stderr.clone() }
+    if !(clang_banner_has_c23(banner) is .Some(false)) { return stderr.clone() }
+    let major = blood.drive_core.clang_version_major(banner) ?? 0
+    let vendor = if blood.drive_core.clang_version_is_apple(banner) is .Some(true) { "Apple Clang" } else { "Clang" }
+    let how = if std.os.macos() { "Install one with `brew install llvm`" } else { "Install a newer Clang" }
+    "${std.text.trim_end(stderr)}\nhint: this package's C sources use C23, which needs Clang $C23_CLANG_MAJOR+ or Apple Clang $C23_APPLE_CLANG_MAJOR+ (Xcode 16.3); found $vendor $major (`$cc_path`). $how, or set `BLOOD_CC` to its path."
+}

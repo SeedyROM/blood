@@ -51,7 +51,7 @@ priv fn emit_cc_cpu_flag_for(target: str, cpu_override: str) -> Option<str> {
 }
 
 /// `target` as a `TargetSpec` for backend flag and arch selection (blank stays `None`). Also
-/// matches below-floor macOS triples from `MACOSX_DEPLOYMENT_TARGET` (`14.4..14.x`,
+/// matches below-floor macOS triples from `MACOSX_DEPLOYMENT_TARGET` (arm64 `14.4..14.x`,
 /// [[cc_effective_target_flag_with]]) without relaxing CLI target validation.
 priv fn cc_emit_target_spec(target: str) -> Option<compiler.TargetSpec> {
     if compiler.target_from_name_or_triple(target) is .Some(spec) { return .Some(spec) }

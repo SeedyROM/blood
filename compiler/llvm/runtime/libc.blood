@@ -11,6 +11,47 @@ pub fn target_is_darwin(t: LlvmTarget) -> bool {
     target_profile(t).is_darwin()
 }
 
+/// Whether `t` parks threads through `__ulock_wait2` / `__ulock_wake` (macOS 11+) instead of the
+/// public `os_sync_*` API, which macOS only has from 14.4. Intel Macs stop at older releases, and
+/// `os_sync_*` itself waits through `__ulock_wait2`. Every other Darwin target keeps the public API.
+@budget(max_heap_allocs: 0)
+pub fn target_uses_ulock(t: LlvmTarget) -> bool { t is LlvmTarget.X86_64MacOs }
+
+/// The unit-local stand-in for `os_sync_wait_on_address_with_timeout` on [[target_uses_ulock]]
+/// targets, with the same parameters, result and `errno`.
+pub const ULOCK_WAIT_TIMEOUT_SYM: str = "__blood_ulock_wait_timeout"
+/// The LLVM parameter types [[ulock_wait_timeout_ir]] takes; a call must pass exactly these.
+pub const ULOCK_WAIT_TIMEOUT_PARAMS: str = "i64, i64, i64, i32, i32, i64"
+
+/// Defines [[ULOCK_WAIT_TIMEOUT_SYM]]. `1` is `UL_COMPARE_AND_WAIT`: a private 32-bit wait, which is
+/// the only form `std/rt/futex.blood` asks for (4 bytes, no flags, `OS_CLOCK_MACH_ABSOLUTE_TIME`).
+/// Anything else fails with `EINVAL` (`22`), as does a zero timeout: `os_sync` refuses it too, but
+/// `__ulock_wait2` would wait forever.
+pub fn ulock_wait_timeout_ir() -> str {
+    std.text.join([
+        "define internal i32 @__blood_ulock_wait_timeout(i64 %addr, i64 %val, i64 %size, i32 %flags, i32 %clock, i64 %timeout) #0 {",
+        "entry:",
+        "  %size_ok = icmp eq i64 %size, 4",
+        "  %flags_ok = icmp eq i32 %flags, 0",
+        "  %clock_ok = icmp eq i32 %clock, 32",
+        "  %timeout_ok = icmp ne i64 %timeout, 0",
+        "  %ok1 = and i1 %size_ok, %flags_ok",
+        "  %ok2 = and i1 %clock_ok, %timeout_ok",
+        "  %ok = and i1 %ok1, %ok2",
+        "  br i1 %ok, label %wait, label %refuse",
+        "wait:",
+        "  %p = inttoptr i64 %addr to ptr",
+        "  %r = call i32 @__ulock_wait2(i32 1, ptr %p, i64 %val, i64 %timeout, i64 0)",
+        "  ret i32 %r",
+        "refuse:",
+        "  %e = call ptr @__error()",
+        "  store i32 22, ptr %e, align 4",
+        "  ret i32 -1",
+        "}",
+        "",
+    ], "\n")
+}
+
 /// Every target the emitter knows stores little-endian words today; projected from
 /// `TARGET_PROFILES` so a big-endian target answers here and `StrFromUtf8Unchecked`, `LoadLe`
 /// and `StoreLe` take their fallback or byte-swapping paths rather than silently reading or
@@ -38,7 +79,8 @@ pub fn target_errno_fn(t: LlvmTarget) -> str {
 /// Android shares `os_tag == 0` with Linux while Bionic exports `__errno` instead of glibc's
 /// `__errno_location`, and x86_64 macOS shares `os_tag == 1` with arm64 macOS while libSystem
 /// requires the `$INODE64` suffix on `stat`, `lstat`, `fstat`, and `fstatat` for the 144-byte
-/// 64-bit-inode `struct stat` (arm64 macOS exports only the unsuffixed names). Returns `None`
+/// 64-bit-inode `struct stat` (arm64 macOS exports only the unsuffixed names). x86_64 macOS also
+/// waits through [[ULOCK_WAIT_TIMEOUT_SYM]] ([[target_uses_ulock]]). Returns `None`
 /// when no rewrite applies (zero allocation on the hot path). // kaizen:allow-compat
 pub fn target_c_symbol_alias(t: LlvmTarget, symbol: str) -> Option<str> {
     if t is LlvmTarget.Aarch64Android && symbol == "__errno_location" {
@@ -50,6 +92,7 @@ pub fn target_c_symbol_alias(t: LlvmTarget, symbol: str) -> Option<str> {
             "lstat" => .Some("lstat$$INODE64")
             "fstat" => .Some("fstat$$INODE64")
             "fstatat" => .Some("fstatat$$INODE64")
+            "os_sync_wait_on_address_with_timeout" => .Some(ULOCK_WAIT_TIMEOUT_SYM.clone())
             _ => .None
         }
     }

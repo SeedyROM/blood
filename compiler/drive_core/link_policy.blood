@@ -122,7 +122,7 @@ pub fn link_is_wasm(target: Target) -> bool {
     target.is_wasm()
 }
 
-/// The Apple or Windows `--target=` pin: macOS keeps its 15.0 pin, every Apple app destination
+/// The Apple or Windows `--target=` pin: macOS keeps its default pin (15.0 on arm64, 13.0 on Intel), every Apple app destination
 /// spells its own versioned triple, and Windows COFF passes its canonical triple through. ELF and
 /// WebAssembly get `""` here (see [[link_effective_target_flag]]).
 pub fn link_target_flag(target: Target) -> str {

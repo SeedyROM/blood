@@ -86,19 +86,27 @@ pub fn compiler.apple_os_runs_on_mac(os: TargetOsKind) -> bool {
     }
 }
 
-/// The Darwin triple a clang `--target=` takes: macOS pins `macosx` and its 15.0 floor; every
+/// The Darwin triple a clang `--target=` takes: macOS pins `macosx` and its default floor (15.0 on
+/// arm64, 13.0 on Intel, whose last supported release varies by machine); every
 /// other Darwin destination spells its canonical triple, so no driver default chooses a slice.
 pub fn compiler.apple_link_triple(t: LlvmTarget) -> str {
     match t {
         LlvmTarget.Aarch64MacOs => "arm64-apple-macosx15.0",
-        LlvmTarget.X86_64MacOs => "x86_64-apple-macosx15.0",
+        LlvmTarget.X86_64MacOs => "x86_64-apple-macosx13.0",
         _ => target_profile(t).triple(),
     }
 }
 
-/// Minimum Darwin kernel major version matching macOS 15.0 (`llvm::Triple::getMacOSXVersion`:
-/// Darwin 24 = macOS 15, Darwin 25 = macOS 26).
-priv const DARWIN_MIN_MAJOR: u16 = 24
+/// Minimum Darwin kernel major version matching `t`'s macOS floor (`llvm::Triple::getMacOSXVersion`:
+/// Darwin 22 = macOS 13, Darwin 24 = macOS 15, Darwin 25 = macOS 26).
+priv fn darwin_min_major(t: LlvmTarget) -> u16 { if t is .X86_64MacOs { 22 } else { 24 } }
+
+/// The oldest macOS version `MACOSX_DEPLOYMENT_TARGET` may name for macOS target `t`. arm64 calls
+/// `os_sync_wait_on_address` (macOS 14.4+); Intel calls `__ulock_wait2` instead
+/// ([[target_uses_ulock]]), so it reaches back to its own 13.0 floor.
+pub fn compiler.macos_deployment_min(t: LlvmTarget) -> AppleVersion {
+    if t is .X86_64MacOs { AppleVersion { major: 13, minor: 0 } } else { AppleVersion { major: 14, minor: 4 } }
+}
 
 /// A two-component Apple deployment version (major.minor). A triple may spell extra dotted
 /// components (`ios17.4.0.0`); the deployment floor compares only the first two.
@@ -110,7 +118,7 @@ pub struct AppleVersion { pub major: u16, pub minor: u16 }
 pub enum AppleTripleRejection {
     /// Below `target`'s `major.minor` OS deployment floor (from `apple_link_triple`).
     BelowFloor { target: LlvmTarget, floor: AppleVersion },
-    /// An explicit `darwin<N>` triple below `min_major` (Darwin 24 = macOS 15.0).
+    /// An explicit `darwin<N>` triple below `min_major` ([[darwin_min_major]]).
     BelowDarwinFloor { target: LlvmTarget, min_major: u16 },
     /// An Apple OS version token whose major or minor component exceeds `u16`.
     OutOfRangeVersion { target: LlvmTarget },
@@ -166,14 +174,14 @@ priv fn triple_os_names_version(part: str) -> bool {
 
 /// Whether `specified` is below the destination's canonical deployment floor. An Apple
 /// triple may name its OS version; one below the floor is refused rather than silently raised
-/// (macOS starts at 15.0, arm64 watchOS devices start at 26.0, and the watchOS simulator keeps
+/// (macOS starts at 15.0 on arm64 and 13.0 on Intel, arm64 watchOS devices start at 26.0, and the watchOS simulator keeps
 /// 10.4).
 priv fn apple_version_below_floor(specified: AppleVersion, floor: AppleVersion) -> bool {
     specified.major < floor.major || (specified.major == floor.major && specified.minor < floor.minor)
 }
 
 /// The deployment floor `t`'s canonical link triple states, for macOS and every Apple app
-/// destination (reading `apple_link_triple` so the macOS 15.0 floor is stated once).
+/// destination (reading `apple_link_triple` so each macOS floor is stated once).
 pub fn compiler.apple_triple_floor(t: LlvmTarget) -> Option<AppleVersion> {
     if !target_profile(t).is_darwin() { return .None }
     let parts: Vec<str> = apple_link_triple(t).split("-")
@@ -1050,16 +1058,16 @@ priv fn parse_triple_checked(name: str) -> Result<TargetSpec, AppleTripleRejecti
     for p in TARGET_PROFILES {
         if p.arch == arch && p.os == os {
             // An Apple triple may name its OS version. Explicit versions below the canonical floor
-            // (including `darwin<N>` below `DARWIN_MIN_MAJOR`, since LLVM maps Darwin 24 to macOS
+            // (including `darwin<N>` below `darwin_min_major`, since LLVM maps Darwin 24 to macOS
             // 15.0) are refused rather than silently raised; an omitted version takes the floor.
             if p.is_darwin() {
                 match triple_os_version(os_part) {
                     .Some(specified) => {
                         if os_part.starts_with("darwin") {
-                            if specified.major < DARWIN_MIN_MAJOR {
+                            if specified.major < darwin_min_major(p.target) {
                                 return .Err(.BelowDarwinFloor {
                                     target: p.target,
-                                    min_major: DARWIN_MIN_MAJOR,
+                                    min_major: darwin_min_major(p.target),
                                 })
                             }
                         } else if apple_triple_floor(p.target) is .Some(floor)

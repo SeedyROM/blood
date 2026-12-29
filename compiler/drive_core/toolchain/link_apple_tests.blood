@@ -78,7 +78,8 @@ test "drive test_runner: every Apple Mach-O link kind re-signs under the final b
 
 test "drive test_runner: a static archive is a real BSD ar and links into a C consumer" {
     let host = host_target()
-    if !link_is_apple(host) { return }
+    // Intel macOS has no static archive writer ([[link_static_archive_unsupported]]).
+    if !link_is_apple_arm64(host) { return }
     provide { std.os.Libc } {
         let dir = scratch_work_dir("staticlib-e2e")?
         defer { std.os.remove_all(dir) ?? () }
@@ -459,19 +460,20 @@ test "drive test_runner: every Apple app destination names its own SDK and stati
     assert mac14_msg.contains("arm64-apple-macosx15.0")
         && mac14_msg.contains("MACOSX_DEPLOYMENT_TARGET")
     let mac_x64_msg = apple_target_refusal("x86_64-apple-macosx10.13") ?? ""
-    assert mac_x64_msg.contains("15.0 floor")
-        && mac_x64_msg.contains("x86_64-apple-macosx15.0")
+    assert mac_x64_msg.contains("13.0 floor")
+        && mac_x64_msg.contains("x86_64-apple-macosx13.0")
+        && mac_x64_msg.contains("13.0 or newer")
         && mac_x64_msg.contains("macos-x64")
         && mac_x64_msg.contains("MACOSX_DEPLOYMENT_TARGET")
     assert (apple_target_refusal("arm64-macosx13.0") ?? "").contains("arm64-apple-macosx15.0")
     assert (apple_target_refusal("arm64-unknown-macosx13.0") ?? "")
         .contains("arm64-apple-macosx15.0")
-    assert (apple_target_refusal("x86_64-macosx10.13") ?? "").contains("x86_64-apple-macosx15.0")
-    let dar23_msg = apple_target_refusal("x86_64-apple-darwin23.1.0") ?? ""
-    assert dar23_msg.contains("Darwin 24+")
-        && dar23_msg.contains("x86_64-apple-macosx15.0")
-        && dar23_msg.contains("macos-x64")
-        && dar23_msg.contains("MACOSX_DEPLOYMENT_TARGET")
+    assert (apple_target_refusal("x86_64-macosx10.13") ?? "").contains("x86_64-apple-macosx13.0")
+    let dar21_msg = apple_target_refusal("x86_64-apple-darwin21.6.0") ?? ""
+    assert dar21_msg.contains("Darwin 22+")
+        && dar21_msg.contains("x86_64-apple-macosx13.0")
+        && dar21_msg.contains("macos-x64")
+        && dar21_msg.contains("MACOSX_DEPLOYMENT_TARGET")
     assert (apple_target_refusal("arm64-apple-darwin0") ?? "").contains("Darwin 24+")
     for ovf_raw in [
         "arm64-apple-macosx65536.0", "arm64-apple-macosx15.65536", "arm64-apple-darwin65536.0",

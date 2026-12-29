@@ -355,7 +355,7 @@ fn tgt_ir_seed(dir: str, root: str, triple: str, arch: str) needs { std.os.Libc,
     assert !std.sys.Fs.exists("$dir/db/kept")?
 }
 
-test "K2 --emit-ir refuses macOS triples below 15.0 and malformed versions while keeping unversioned defaults" {
+test "K2 --emit-ir refuses macOS triples below their floor and malformed versions while keeping unversioned defaults" {
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         let saved_deploy = provide { std.sys.SystemEnv } { std.sys.Env.var("MACOSX_DEPLOYMENT_TARGET") }
         defer {
@@ -393,7 +393,7 @@ test "K2 --emit-ir refuses macOS triples below 15.0 and malformed versions while
             }),
             root,
         )?
-        assert mac_x64.code == 1 && mac_x64.text.contains("x86_64-apple-macosx15.0")
+        assert mac_x64.code == 1 && mac_x64.text.contains("x86_64-apple-macosx13.0")
         assert !std.sys.Fs.exists("$dir/mac-x64")?
 
         let dar23 = tgt_run(

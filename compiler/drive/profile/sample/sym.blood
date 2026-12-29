@@ -101,12 +101,14 @@ priv const POOL_RESCUE_IDLE_PARK_SYM: str = "std.rt.pool_rescue_idle_park"
 
 /// Whether a root-to-leaf demangled stack from macOS `/usr/bin/sample` ends in a Darwin
 /// `os_sync_wait_on_address{,_with_timeout}` -> `__ulock_wait2` wait with at least one caller
-/// frame above it.
+/// frame above it. Intel macOS calls `__ulock_wait2` straight from the runtime's own park frames.
 priv fn ends_with_darwin_sync_wait(names: Vec<str>) -> bool {
     let n = names.len()
     if n < 3 || names[n - 1] != "__ulock_wait2" { return false }
     let waiter = names[n - 2]
     waiter == "os_sync_wait_on_address" || waiter == "os_sync_wait_on_address_with_timeout"
+        || waiter == "__blood_ulock_wait_timeout" || waiter == POOL_RESCUE_IDLE_PARK_SYM
+        || waiter.starts_with("std.rt.park_u32") || waiter == "std.rt.native_wait_once"
 }
 
 /// Report note emitted when the macOS `sample` backend excludes parked `PoolTasks` rescue-thread

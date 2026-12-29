@@ -728,8 +728,8 @@ test "target_live_blocks folds TargetOs guards and target_mask without failing o
     assert live_linux[0] && live_linux[1] && !live_linux[2] && !live_linux[3] && !live_linux[4]
 }
 
-test "runtime primitives: BirOp.Park emits public os_sync APIs on Darwin targets" {
-    for target in ["aarch64-apple-darwin", "arm64-apple-ios17.4"] {
+test "runtime primitives: BirOp.Park emits public os_sync APIs on Darwin targets and ulock on Intel macOS" {
+    for target in ["aarch64-apple-darwin", "arm64-apple-ios17.4", "x86_64-apple-darwin"] {
         let m = empty_module()
         m.refs = [tcallee(0xB91)]
         m.types = [.Unit, ty_scalar(.U64), ty_scalar(.U32)]
@@ -770,6 +770,15 @@ test "runtime primitives: BirOp.Park emits public os_sync APIs on Darwin targets
             unchecked_bounds: false, module: m, library: .None,
         }
         let ir = emit_fn_unit(ir_probe_unit(w, [])?)?
+        if target == "x86_64-apple-darwin" {
+            assert ir.contains("declare i32 @__ulock_wait2(i32, ptr, i64, i64, i64) nounwind")
+            assert ir.contains("declare i32 @__ulock_wake(i32, ptr, i64) nounwind")
+            assert ir.contains("call i32 @__ulock_wait2(i32 1, ptr %pkp_")
+            assert ir.contains("call i32 @__ulock_wake(i32 1, ptr %pkp_")
+            assert ir.contains("call i32 @__ulock_wake(i32 257, ptr %pkp_")
+            assert !ir.contains("os_sync")
+            continue
+        }
         assert ir.contains("declare i32 @os_sync_wait_on_address(ptr, i64, i64, i32) nounwind")
         assert ir.contains("declare i32 @os_sync_wake_by_address_any(ptr, i64, i32) nounwind")
         assert ir.contains("declare i32 @os_sync_wake_by_address_all(ptr, i64, i32) nounwind")

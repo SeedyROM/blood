@@ -245,7 +245,8 @@ priv fn macos_floor_refusal(raw: str, target: compiler.LlvmTarget, requirement: 
     let short = compiler.target_profile(target).spelling()
     let msg = "macOS targets $requirement; '$raw' is below the floor and is refused, not raised "
     msg.push("(set MACOSX_DEPLOYMENT_TARGET with '--target $short' ")
-    msg.push("to override the macOS deployment version, 14.4 or newer)")
+    let min = compiler.macos_deployment_min(target)
+    msg.push("to override the macOS deployment version, ${min.major}.${min.minor} or newer)")
     msg
 }
 

@@ -3,7 +3,8 @@ namespace std.rt;
 
 /// Timed 0-FD wait: Linux `syscall(SYS_futex, ...)` (`202` x86-64, `98` aarch64), Darwin's public
 /// `os_sync_wait_on_address_with_timeout` (libSystem, macOS 14.4+ / iOS 17.4+ / tvOS 17.4+ /
-/// visionOS 1.1+ / watchOS 10.4+), and POSIX `nanosleep` for the bounded backoff used when a
+/// visionOS 1.1+ / watchOS 10.4+; the emitter routes Intel macOS to `__ulock_wait2` instead, which
+/// macOS 11+ has), and POSIX `nanosleep` for the bounded backoff used when a
 /// native timed wait is absent or fails persistently.
 @target(os: "linux", os: "macos")
 priv shareable extern service WaitSys {

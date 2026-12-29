@@ -300,6 +300,11 @@ test "the emitted unwind poisons held critical sections before the scope unwind,
         assert ma.contains("call i32 @os_sync_wake_by_address_all(ptr %p, i64 4, i32 0)")
         assert !ma.contains("__ulock_")
     }
+    // Intel macOS runs releases older than `os_sync_*` (14.4), so it wakes through `__ulock_wake`.
+    let mx = unit_rt_ir(RtInput { target: "x86_64-apple-darwin", arena_capacity_bytes: 65536, unchecked_bounds: false, mode: RtMode.Library })?
+    assert mx.contains("declare i32 @__ulock_wake(i32, ptr, i64) nounwind")
+    assert mx.contains("call i32 @__ulock_wake(i32 257, ptr %p, i64 0)")
+    assert !mx.contains("os_sync")
     let wi = unit_rt_ir(RtInput { target: "x86_64-pc-windows-msvc", arena_capacity_bytes: 65536, unchecked_bounds: false, mode: RtMode.Library })?
     assert wi.contains("declare void @WakeByAddressAll(ptr) nounwind")
     // AArch64 Linux and Android use the asm-generic futex syscall number 98; x86-64 Linux uses 202.

@@ -603,10 +603,11 @@ priv fn cc_parse_macos_version_part(part: str, max_val: u16) -> Option<u16> {
 
 /// Strictly parse `MACOSX_DEPLOYMENT_TARGET`. Trims surrounding whitespace; accepts `major`,
 /// `major.minor`, or `major.minor.patch` of non-empty ASCII digit segments within
-/// `[[MacOsVersion]]` bounds (`14.4` minimum). Unset, empty, malformed, or below-floor values
-/// return `None` so callers keep the default `15.0` pin (matching
-/// `cc_resolve_cpu_override_for_host`).
-priv fn cc_parse_macos_deployment_target(raw: str) -> Option<MacOsVersion> {
+/// `[[MacOsVersion]]` bounds and at or above macOS `target`'s [[compiler.macos_deployment_min]].
+/// Unset, empty, malformed, or below-floor values return `None` so callers keep `target`'s default
+/// pin (matching `cc_resolve_cpu_override_for_host`).
+priv fn cc_parse_macos_deployment_target(raw: str, target: blood.drive_core.Target) -> Option<MacOsVersion> {
+    let min = compiler.macos_deployment_min(target.llvm_target())
     let t = std.text.trim(raw)
     if t.len == 0u64 { return Option<MacOsVersion>.None }
     let parts = std.text.split(t, ".")
@@ -614,14 +615,14 @@ priv fn cc_parse_macos_deployment_target(raw: str) -> Option<MacOsVersion> {
     let Option.Some { value: major } = cc_parse_macos_version_part(parts[0], MACOS_VERSION_MAJOR_MAX) else {
         return Option<MacOsVersion>.None
     }
-    if major < MACOS_VERSION_MAJOR_MIN { return Option<MacOsVersion>.None }
+    if major < min.major { return Option<MacOsVersion>.None }
     let minor: u16 = if parts.len() >= 2u64 {
         let Option.Some { value } = cc_parse_macos_version_part(parts[1], MACOS_VERSION_MINOR_MAX) else {
             return Option<MacOsVersion>.None
         }
         value
     } else { 0u16 }
-    if major == MACOS_VERSION_MAJOR_MIN && minor < MACOS_VERSION_MINOR_MIN {
+    if major == min.major && minor < min.minor {
         return Option<MacOsVersion>.None
     }
     let patch: u16 = if parts.len() == 3u64 {

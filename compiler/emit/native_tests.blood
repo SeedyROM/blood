@@ -681,7 +681,7 @@ priv fn nn_target_refused(text: str) -> bool {
 
 test "link_target_flag pins every Apple destination's deployment floor and nothing elsewhere" {
     assert nn_link_target_flag("arm64-apple-darwin27.0.0")? == "--target=arm64-apple-macosx15.0"
-    assert nn_link_target_flag(" x86_64-apple-darwin ")? == "--target=x86_64-apple-macosx15.0"
+    assert nn_link_target_flag(" x86_64-apple-darwin ")? == "--target=x86_64-apple-macosx13.0"
     assert nn_link_target_flag("aarch64-apple-darwin")? == "--target=arm64-apple-macosx15.0"
     assert nn_link_target_flag("arm64-apple-ios")? == "--target=arm64-apple-ios17.4"
     assert nn_link_target_flag("arm64-apple-ios17.4")? == "--target=arm64-apple-ios17.4"

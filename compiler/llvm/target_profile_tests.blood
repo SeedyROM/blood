@@ -232,7 +232,7 @@ test "the ten Apple arm64 rows share Darwin facts and state SDK, triple and floo
     assert apple_link_triple(LlvmTarget.Aarch64MacOs) == "arm64-apple-macosx15.0"
     assert (apple_sdk(mac.os) ?? AppleSdk.WatchSimulator) is AppleSdk.MacOsx
     assert (apple_sdk(TargetOsKind.MacOs) ?? AppleSdk.WatchSimulator).name() == "macosx"
-    assert apple_link_triple(LlvmTarget.X86_64MacOs) == "x86_64-apple-macosx15.0"
+    assert apple_link_triple(LlvmTarget.X86_64MacOs) == "x86_64-apple-macosx13.0"
 
     let ios = target_profile(LlvmTarget.Aarch64Ios)
     assert (apple_sdk(ios.os) ?? AppleSdk.MacOsx) is AppleSdk.IphoneOs
@@ -296,8 +296,8 @@ test "an Apple triple below its destination floor is refused, never raised" {
     assert target_from_triple("arm64-apple-ios65536.0") is Option.None
     assert target_from_triple("arm64-apple-ios17.65536") is Option.None
 
-    // macOS triples enforce the 15.0 floor on `macos`/`macosx` spellings and Darwin 24+ on
-    // `darwin<N>`, keep unversioned defaults, and refuse out-of-range numeric suffixes.
+    // macOS triples enforce the 15.0 floor (13.0 on Intel) on `macos`/`macosx` spellings and
+    // Darwin 24+ (22+ on Intel) on `darwin<N>`, keep unversioned defaults, and refuse out-of-range numeric suffixes.
     for ok_arm in [
         "arm64-apple-macosx", "arm64-apple-macos", "arm64-apple-macosx15", "arm64-apple-macosx15.0",
         "arm64-apple-macosx015.0", "arm64-apple-macosx15.0.0", "arm64-apple-macosx15.0.0.0",
@@ -312,7 +312,10 @@ test "an Apple triple below its destination floor is refused, never raised" {
         "x86_64-apple-macosx15.0", "x86_64-apple-macosx015.0", "x86_64-apple-macosx15.0.0",
         "x86_64-macosx15.0", "x86_64-unknown-macosx15.0", "x86_64-apple-macos15.4",
         "x86_64-apple-macosx26.0", "x86_64-apple-darwin", "x86_64-apple-darwin24",
-        "x86_64-apple-darwin24.0.0", "x86_64-apple-darwin25",
+        "x86_64-apple-darwin24.0.0", "x86_64-apple-darwin25", "x86_64-apple-macosx13.0",
+        "x86_64-apple-macosx13.4", "x86_64-apple-macosx14.0", "amd64-apple-macos13.0",
+        "x86_64-macosx14.0", "x86_64-apple-darwin22", "x86_64-apple-darwin22.5.0",
+        "x86_64-apple-darwin23.1.0",
     ] {
         assert target_from_triple(ok_x64) == .Some(.X86_64MacOs)
     }
@@ -321,12 +324,12 @@ test "an Apple triple below its destination floor is refused, never raised" {
         "arm64-apple-macosx14.9", "arm64-apple-macosx014.9", "arm64-apple-macosx14.9.9",
         "arm64-apple-macos13", "arm64-apple-macos14.0", "ARM64-APPLE-MACOSX13.0",
         "ARM64-APPLE-MACOSX15.0", "arm64-apple-macosx15.0-simulator",
-        "arm64-apple-macosx15.0-macabi", "x86_64-apple-macosx10.13", "x86_64-apple-macosx13.0",
-        "x86_64-apple-macosx14.0", "amd64-apple-macos13.0", "arm64-macosx13.0",
-        "arm64-unknown-macosx13.0", "x86_64-macosx14.0", "arm64-apple-macosx0.0",
+        "arm64-apple-macosx15.0-macabi", "x86_64-apple-macosx10.13", "x86_64-apple-macosx12.0",
+        "x86_64-apple-macosx12.7", "amd64-apple-macos12.0", "arm64-macosx13.0",
+        "arm64-unknown-macosx13.0", "x86_64-macosx12.0", "arm64-apple-macosx0.0",
         "arm64-apple-darwin0", "arm64-apple-darwin14.0.0", "arm64-apple-darwin23",
         "arm64-apple-darwin23.1.0", "arm64-apple-darwin23.9.9", "x86_64-apple-darwin0",
-        "x86_64-apple-darwin23", "x86_64-apple-darwin23.1.0", "arm64-apple-macosx65536.0",
+        "x86_64-apple-darwin21", "x86_64-apple-darwin21.6.0", "arm64-apple-macosx65536.0",
         "arm64-apple-macosx15.65536", "x86_64-apple-macos65536.0", "arm64-apple-darwin65536.0",
         "arm64-apple-darwin24.65536", "arm64-apple-macosx.", "arm64-apple-macosx15.",
         "arm64-apple-macosx15..0", "arm64-apple-macosx13.0abc", "arm64-apple-macosxx",
@@ -337,6 +340,12 @@ test "an Apple triple below its destination floor is refused, never raised" {
         == .BelowFloor { target: .Aarch64MacOs, floor: AppleVersion { major: 15, minor: 0 } }
     assert apple_triple_rejection("arm64-apple-darwin23")
         == .BelowDarwinFloor { target: .Aarch64MacOs, min_major: 24 }
+    assert apple_triple_rejection("x86_64-apple-macosx12.0")
+        == .BelowFloor { target: .X86_64MacOs, floor: AppleVersion { major: 13, minor: 0 } }
+    assert apple_triple_rejection("x86_64-apple-darwin21")
+        == .BelowDarwinFloor { target: .X86_64MacOs, min_major: 22 }
+    assert macos_deployment_min(.Aarch64MacOs) == AppleVersion { major: 14, minor: 4 }
+    assert macos_deployment_min(.X86_64MacOs) == AppleVersion { major: 13, minor: 0 }
     assert apple_triple_rejection("arm64-apple-macosx65536.0")
         == .OutOfRangeVersion { target: .Aarch64MacOs }
     assert apple_triple_rejection("arm64-apple-macosx15.") == .Unrecognized

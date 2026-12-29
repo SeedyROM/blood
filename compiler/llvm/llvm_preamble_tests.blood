@@ -911,6 +911,40 @@ test "target_c_symbol_alias rewrites stat family to INODE64 on x86_64 macOS only
     assert ir_arm.contains("@fstat()")
 }
 
+test "Intel macOS binds the timed address wait to a local __ulock_wait2 helper" {
+    let raw = "os_sync_wait_on_address_with_timeout"
+    assert target_c_symbol_alias(.X86_64MacOs, raw) == .Some("__blood_ulock_wait_timeout")
+    for tgt in [LlvmTarget.Aarch64MacOs, LlvmTarget.Aarch64Ios, LlvmTarget.X86_64Linux] {
+        assert target_c_symbol_alias(tgt, raw) is .None
+    }
+    let m = empty_module()
+    let memo = emit_memo(m)
+    let (w64, w32) = (CParam.Int { scalar: .U64 }, CParam.Int { scalar: .U32 })
+    let sig = CSignature {
+        symbol: raw.clone(), kind: .Plain, params: [w64, w64, w64, w32, w32, w64],
+        ret: .Int { scalar: .I32 }, errno: false, variadic_from: .None, callbacks: [],
+    }
+    let rows: Vec<EmitRow> = []
+    collect_ccall_decls(m, mut memo, .X86_64MacOs, sig, mut rows)?
+    collect_ccall_decls(m, mut memo, .X86_64MacOs, sig, mut rows)?
+    sort_and_dedup(mut rows)?
+    let defs: u64 = 0
+    for r in rows {
+        assert !r.text.contains("os_sync")
+        if r.text.contains("define internal i32 @__blood_ulock_wait_timeout(") { defs += 1 }
+    }
+    assert defs == 1
+    let lines = row_lines(rows)
+    assert lines.contains("declare i32 @__ulock_wait2(i32, ptr, i64, i64, i64) nounwind")
+    assert lines.contains("declare ptr @__error() nounwind")
+    assert decl_in(sig, .Aarch64MacOs)?.contains("declare i32 @os_sync_wait_on_address_with_timeout(")
+
+    // The helper's types are fixed, so a binding with others is refused instead of miscalled.
+    let odd = CSignature { params: [w64, w64], ..sig }
+    let odd_rows: Vec<EmitRow> = []
+    assert (try collect_ccall_decls(m, mut memo, .X86_64MacOs, odd, mut odd_rows)).is_err()
+}
+
 test "target_c_symbol_alias rewrites __errno_location to __errno on Android without duplicating declarations" {
     assert target_c_symbol_alias(LlvmTarget.Aarch64Android, "__errno_location") == Option.Some("__errno")
     assert target_c_symbol_alias(LlvmTarget.Aarch64Linux, "__errno_location") is Option.None

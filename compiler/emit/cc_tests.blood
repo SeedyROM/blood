@@ -261,7 +261,7 @@ test "emit_cc_cpu_flag_for honors BLOOD_CPU overrides including generic, bare na
     // Intel Macs get the same AVX2 baseline the other two x86-64 targets already use, instead of
     // clang's SSE2 default.
     assert emit_cc_cpu_flag_for("x86_64-apple-darwin", "") is Option.Some { value: "-march=x86-64-v3" }
-    assert emit_cc_cpu_flag_for("x86_64-apple-darwin23.1.0", "generic") is Option.None
+    assert emit_cc_cpu_flag_for("x86_64-apple-darwin21.6.0", "generic") is Option.None
     assert emit_cc_cpu_flag_for("x86_64-unknown-linux-gnu", "x86-64-v4") is Option.Some { value: "-march=x86-64-v4" }
     assert emit_cc_cpu_flag_for("aarch64-unknown-linux-gnu", "neoverse-n1") is Option.Some { value: "-mcpu=neoverse-n1" }
     assert emit_cc_cpu_flag_for("x86_64-unknown-linux-gnu", " -march=native ") is Option.Some { value: "-march=native" }
@@ -908,7 +908,7 @@ test "cc_identity_flags pins Darwin and passes --target= for ELF cross-targets a
     assert mac_rel[0] == "-O3" && mac_rel[1] == "-flto=thin" && mac_rel[2] == "-mcpu=apple-m1" && !mac_rel.contains("-faddrsig")
     assert mac_rel[mac_rel.len() - 1] == "--target=arm64-apple-macosx15.0"
     let intel = cc_identity_flags(blood.drive_core.EmitPurpose.Test, "x86_64-apple-darwin23.1.0", "", blood.drive_core.LtoMode.Thin)
-    assert intel[intel.len() - 1] == "--target=x86_64-apple-macosx15.0" && !intel.contains("-faddrsig")
+    assert intel[intel.len() - 1] == "--target=x86_64-apple-macosx13.0" && !intel.contains("-faddrsig")
     assert !cc_identity_flags(.Test, "arm64-apple-ios17.4", "", .Off).contains("-faddrsig")
     let linux = cc_identity_flags(blood.drive_core.EmitPurpose.Test, "x86_64-unknown-linux-gnu", "", blood.drive_core.LtoMode.Thin)
     assert linux.len() == 13 && linux[0] == "-O0" && linux[1] == "-gline-tables-only" && linux[2] == "-march=x86-64-v3" && linux[linux.len() - 1] == "--target=x86_64-unknown-linux-gnu"
@@ -4586,13 +4586,15 @@ test "cross-arch BLOOD_CPU honors target-arch overrides, isolates cache keys, en
     }
 }
 test "MACOSX_DEPLOYMENT_TARGET parser validates format, bounds, whitespace, and non-macOS targets" {
-    // Unset, empty, and whitespace-only keep the default 15.0 pin.
+    let (arm, x64) = (blood.drive_core.MACOS_ARM64, blood.drive_core.MACOS_X64)
+    // Unset, empty, and whitespace-only keep the default pin: 15.0 on arm64, 13.0 on Intel.
     for empty in ["", "   ", "\t\n "] {
-        assert cc_parse_macos_deployment_target(empty) is Option.None
+        assert cc_parse_macos_deployment_target(empty, arm) is Option.None
+        assert cc_parse_macos_deployment_target(empty, x64) is Option.None
         assert cc_compile_target_flag_with("arm64-apple-darwin", empty) == "--target=arm64-apple-macosx15.0"
         assert cc_compile_target_flag_with("aarch64-apple-darwin", empty) == "--target=arm64-apple-macosx15.0"
         assert cc_compile_target_flag_with("arm64-apple-darwin27.0.0", empty) == "--target=arm64-apple-macosx15.0"
-        assert cc_compile_target_flag_with("x86_64-apple-darwin24.0.0", empty) == "--target=x86_64-apple-macosx15.0"
+        assert cc_compile_target_flag_with("x86_64-apple-darwin24.0.0", empty) == "--target=x86_64-apple-macosx13.0"
     }
 
     // Valid spellings normalize canonical major.minor (or major.minor.patch when patch > 0).
@@ -4613,7 +4615,8 @@ test "MACOSX_DEPLOYMENT_TARGET parser validates format, bounds, whitespace, and 
         ("999.99.99", 999u16, 99u8, 99u8, "999.99.99"),
     ]
     for (raw, want_maj, want_min, want_pat, want_txt) in valid {
-        let Option.Some { value: v } = cc_parse_macos_deployment_target(raw) else { assert false; return }
+        let Option.Some { value: v } = cc_parse_macos_deployment_target(raw, arm) else { assert false; return }
+        assert cc_parse_macos_deployment_target(raw, x64) == .Some(v)
         assert v.major == want_maj && v.minor == want_min && v.patch == want_pat
         assert cc_macos_deployment_target_text(v) == want_txt
         // Verify exact Mach-O XXXX.YY.ZZ packing round-trip.
@@ -4624,19 +4627,27 @@ test "MACOSX_DEPLOYMENT_TARGET parser validates format, bounds, whitespace, and 
         assert cc_compile_target_flag_with("x86_64-apple-darwin", raw) == "--target=x86_64-apple-macosx$want_txt"
     }
 
-    // Malformed, non-ASCII-digit, or out-of-range strings fall back cleanly to 15.0.
+    // Malformed, non-ASCII-digit, or out-of-range strings fall back cleanly to the default pin.
     let invalid: Vec<str> = [
         "abc", "14.", ".14", ".", "..", "14..1", "14.2.", "14.2.1.0",
         "-1", "-14.0", "+14.0", "14.-1", "14. 5", "14 .5", "14 5", "14.5a", "14_0",
-        "0", "0.0", "9", "9.99", "10.14", "10.15", "11.0", "13.0",
-        "14", "14.0", "14.0.0", "14.2.1", "14.3", "14.3.99",
+        "0", "0.0", "9", "9.99", "10.14", "10.15", "11.0", "12", "12.7.6",
         "14.100", "14.0.100", "14.255", "14.256", "14.999",
         "1000.0", "65535.255.255", "99999.0", "99999999999999999999.0",
     ]
     for bad in invalid {
-        assert cc_parse_macos_deployment_target(bad) is Option.None
+        assert cc_parse_macos_deployment_target(bad, arm) is Option.None
+        assert cc_parse_macos_deployment_target(bad, x64) is Option.None
         assert cc_compile_target_flag_with("arm64-apple-darwin", bad) == "--target=arm64-apple-macosx15.0"
-        assert cc_compile_target_flag_with("x86_64-apple-darwin", bad) == "--target=x86_64-apple-macosx15.0"
+        assert cc_compile_target_flag_with("x86_64-apple-darwin", bad) == "--target=x86_64-apple-macosx13.0"
+    }
+
+    // Intel reaches back to 13.0 through `__ulock_wait2`; arm64 needs 14.4 for `os_sync_*`.
+    for old in ["13.0", "13.4", "13.7.8", "14.0", "14.2.1", "14.3", "14.3.99"] {
+        assert cc_parse_macos_deployment_target(old, arm) is Option.None
+        assert cc_compile_target_flag_with("arm64-apple-darwin", old) == "--target=arm64-apple-macosx15.0"
+        assert cc_parse_macos_deployment_target(old, x64) is .Some(_)
+        assert cc_compile_target_flag_with("x86_64-apple-darwin", old) == "--target=x86_64-apple-macosx$old"
     }
 
     // Non-macOS targets, Apple app slices, blank, and unrecognized triples stay untouched.
@@ -4724,7 +4735,7 @@ test "MACOSX_DEPLOYMENT_TARGET flows to libLLVM, emit-ir, link argv, and cache k
     let nc_arm = emit_ir_native_cflags("arm64-apple-darwin", cc_1421.clone(), [], [])?
     assert nc_arm.contains("--target=arm64-apple-macosx14.5.1")
     let nc_x64 = emit_ir_native_cflags("x86_64-apple-darwin", cc_1421.clone(), [], [])?
-    assert nc_x64.contains("--target=x86_64-apple-macosx15.0")
+    assert nc_x64.contains("--target=x86_64-apple-macosx13.0")
 
     // cc_link_inputs_for_target prepends -target <triple> only for non-default macOS image links.
     let raw_in = blood.drive_core.LinkInputs { ld_flags: ["-Wl,-search_paths_first"] }

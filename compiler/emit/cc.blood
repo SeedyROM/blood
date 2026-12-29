@@ -147,17 +147,15 @@ pub struct NativeLinkSpec {
     units: Vec<blood.drive_core.NativeUnitGroup> = []
 }
 
-/// Environment variable overriding the default macOS `15.0` deployment pin (`--target=*-apple-macosx<ver>`).
+/// Environment variable overriding the default macOS deployment pin (`15.0` on arm64, `13.0` on Intel) (`--target=*-apple-macosx<ver>`).
 priv const MACOS_DEPLOYMENT_TARGET_ENV: str = "MACOSX_DEPLOYMENT_TARGET"
-priv const MACOS_VERSION_MAJOR_MIN: u16 = 14u16
-priv const MACOS_VERSION_MINOR_MIN: u16 = 4u16
 priv const MACOS_VERSION_MAJOR_MAX: u16 = 999u16
 priv const MACOS_VERSION_MINOR_MAX: u16 = 99u16
 priv const MACOS_VERSION_PATCH_MAX: u16 = 99u16
 
 /// Validated macOS deployment target parsed from `MACOSX_DEPLOYMENT_TARGET` (`major`,
-/// `major.minor`, or `major.minor.patch`). The lower bound (`14.4`) matches
-/// `os_sync_wait_on_address` availability; the upper bounds (`999`, `99`, `99`) match
+/// `major.minor`, or `major.minor.patch`). The lower bound is
+/// [[compiler.macos_deployment_min]] (`14.4` on arm64, `13.0` on Intel); the upper bounds (`999`, `99`, `99`) match
 /// Apple/LLVM Clang's `Darwin::AddDeploymentTarget` limits (avoiding Clang's invalid-version
 /// error and the silent `0.0` promotion to the host SDK) and fit strictly inside Mach-O
 /// `LC_BUILD_VERSION` `XXXX.YY.ZZ` packing (`(major << 16) | (minor << 8) | patch`, max
@@ -178,7 +176,7 @@ priv fn cc_macos_triple_prefix(target: blood.drive_core.Target) -> Option<str> {
 /// (`Aarch64MacOs`, `X86_64MacOs`) when valid; other targets and Apple app slices stay untouched.
 priv fn cc_effective_target_flag_with(target: blood.drive_core.Target, macos_deployment_target: str) -> str {
     if cc_macos_triple_prefix(target) is Option.Some { value: prefix }
-        && cc_parse_macos_deployment_target(macos_deployment_target) is Option.Some { value: ver }
+        && cc_parse_macos_deployment_target(macos_deployment_target, target) is Option.Some { value: ver }
     {
         return "${prefix}${cc_macos_deployment_target_text(ver)}"
     }
@@ -204,7 +202,7 @@ priv fn cc_identity_macos_version(cc: CcIdentity, target: blood.drive_core.Targe
     for f in tcc.flags {
         if f.starts_with(prefix) {
             let suffix = f[prefix.len()..f.len()].clone()
-            if suffix == std.text.trim(suffix) && cc_parse_macos_deployment_target(suffix) is .Some(ver) {
+            if suffix == std.text.trim(suffix) && cc_parse_macos_deployment_target(suffix, target) is .Some(ver) {
                 found = .Some(ver)
             }
         }
@@ -235,7 +233,7 @@ priv fn cc_macos_minos_for_with(
         return .Some(cc_pack_macos_version(ver))
     }
     if plan_minos is .Some(minos) { return .Some(minos) }
-    if cc_parse_macos_deployment_target(deployment_target) is .Some(ver) {
+    if cc_parse_macos_deployment_target(deployment_target, target) is .Some(ver) {
         return .Some(cc_pack_macos_version(ver))
     }
     .None

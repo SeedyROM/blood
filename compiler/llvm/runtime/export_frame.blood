@@ -574,6 +574,7 @@ priv const DECL_FUTEX_SYSCALL_LINE: str = base_c_decl_line("syscall", PtrWidth.B
 priv const DECL_FUTEX_SYSCALL_LINE_NONLAZY: str = base_c_decl_line_nonlazy("syscall")
 priv const DECL_FUTEX_OS_SYNC_WAKE_ALL_LINE: str =
     base_c_decl_line("os_sync_wake_by_address_all", PtrWidth.B64)
+priv const DECL_FUTEX_ULOCK_WAKE_LINE: str = base_c_decl_line("__ulock_wake", PtrWidth.B64)
 priv const DECL_FUTEX_WAKE_BY_ADDRESS_ALL_LINE: str = base_c_decl_line("WakeByAddressAll", PtrWidth.B64)
 
 /// `@__blood_futex_wake_all`'s Linux/Android `SYS_futex` declaration and helper. `nr` is the
@@ -605,7 +606,16 @@ priv fn write_mutex_unwind(mut out: str, link: str, target: LlvmTarget) {
     // Linux/Android architecture must state its `SYS_futex` number instead of silently inheriting
     // x86-64's `202`.
     match target {
-        LlvmTarget.Aarch64MacOs | LlvmTarget.X86_64MacOs | LlvmTarget.Aarch64Ios
+        // Before macOS 14.4 there is no `os_sync_*` ([[target_uses_ulock]]). `257` is
+        // `UL_COMPARE_AND_WAIT | ULF_WAKE_ALL`.
+        LlvmTarget.X86_64MacOs => {
+            out.push(DECL_FUTEX_ULOCK_WAKE_LINE)
+            out.push("\ndefine internal void @__blood_futex_wake_all(i64 %a) cold noinline #0 {\n")
+            out.push("entry:\n  %p = inttoptr i64 %a to ptr\n")
+            out.push("  %r = call i32 @__ulock_wake(i32 257, ptr %p, i64 0)\n")
+            out.push("  ret void\n}\n\n")
+        }
+        LlvmTarget.Aarch64MacOs | LlvmTarget.Aarch64Ios
         | LlvmTarget.Aarch64IosSimulator | LlvmTarget.Aarch64MacCatalyst | LlvmTarget.Aarch64Tvos
         | LlvmTarget.Aarch64TvosSimulator | LlvmTarget.Aarch64Xros | LlvmTarget.Aarch64XrosSimulator
         | LlvmTarget.Aarch64Watchos | LlvmTarget.Aarch64WatchosSimulator => {

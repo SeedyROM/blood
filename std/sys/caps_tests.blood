@@ -57,7 +57,8 @@ test "Caps.Live reports consistent OS-level capabilities on the current host" {
         // do not assert cross-probe implications across separate io_uring_setup calls here.
     } else if std.os.target_os() == 1u8 {
         assert snap.get(std.sys.Cap.Kqueue) == std.sys.CapState.Yes
-        assert snap.get(std.sys.Cap.OsSyncWait) == std.sys.CapState.Yes
+        // `os_sync_*` arrived in macOS 14.4, and Intel Macs run older releases without it.
+        assert snap.get(std.sys.Cap.OsSyncWait) != std.sys.CapState.Denied
         assert snap.get(std.sys.Cap.Epoll) == std.sys.CapState.No
         assert snap.get(std.sys.Cap.IoUring) == std.sys.CapState.No
     } else if std.os.target_os() == 2u8 {

@@ -24,7 +24,7 @@
 #import <Cocoa/Cocoa.h>
 #import <Carbon/Carbon.h>
 #import <QuartzCore/CAMetalLayer.h>
-#import <QuartzCore/CADisplayLink.h>
+#import <QuartzCore/QuartzCore.h>
 #import <QuartzCore/CATransaction.h>
 #include <crt_externs.h>
 #include <dispatch/dispatch.h>
@@ -156,7 +156,7 @@ typedef struct MacShell {
     GlassKnobs         glass;
     UiMetal         *metal;
     bool               metal_trace;
-    // CADisplayLink instance on macOS 14.0+ (typed as id for pre-14 deployment-target safety).
+    // CADisplayLink on macOS 14.0+, UiTimerLink before it; both answer UiDisplayLink.
     id                 display_link;
     bool               link_running;
     bool               in_live_resize;
@@ -971,17 +971,81 @@ static void on_shader_ready(void *ctx) {
     if (!s->headless) post_wakeup_event();
 }
 
+// The part of CADisplayLink (macOS 14+) this shell uses. Going through a protocol compiles against
+// older SDKs, which mark the class unavailable, and lets UiTimerLink stand in for it at run time.
+@protocol UiDisplayLink <NSObject>
+@property(nonatomic, getter=isPaused) BOOL paused;
+@property(nonatomic, readonly) CFTimeInterval targetTimestamp;
+- (void)invalidate;
+@end
+
+#if __MAC_OS_X_VERSION_MAX_ALLOWED < 140000
+@interface NSWindow (UiMacOS14)
+- (id)displayLinkWithTarget:(id)target selector:(SEL)selector;
+@end
+@interface NSApplication (UiMacOS14)
+- (void)yieldActivationToApplication:(NSRunningApplication *)application;
+@end
+#endif
+
+// Display link for macOS 13 and older: a main run loop timer at the screen's refresh rate. A paused
+// timer never fires, so an idle window still has no wakeups.
+@interface UiTimerLink : NSObject <UiDisplayLink>
+- (instancetype)initWithWindow:(NSWindow *)window target:(id)target selector:(SEL)selector;
+@end
+
+@implementation UiTimerLink {
+    __weak id _target;
+    SEL _selector;
+    NSTimer *_timer;
+    NSTimeInterval _period;
+    BOOL _paused;
+}
+- (instancetype)initWithWindow:(NSWindow *)window target:(id)target selector:(SEL)selector {
+    if (!(self = [super init])) return nil;
+    NSInteger hz = 60;
+    if (@available(macOS 12.0, *)) {
+        NSScreen *screen = window.screen ?: NSScreen.mainScreen;
+        if (screen.maximumFramesPerSecond > 0) hz = screen.maximumFramesPerSecond;
+    }
+    _target = target;
+    _selector = selector;
+    _period = 1.0 / (double)hz;
+    _paused = YES;
+    __weak UiTimerLink *weak = self;
+    _timer = [NSTimer timerWithTimeInterval:_period repeats:YES block:^(NSTimer *t) {
+        (void)t;
+        [weak fire];
+    }];
+    _timer.fireDate = NSDate.distantFuture;
+    [NSRunLoop.mainRunLoop addTimer:_timer forMode:NSRunLoopCommonModes];
+    return self;
+}
+- (void)fire {
+    id target = _target;
+    if (_paused || !target) return;
+    ((void (*)(id, SEL, id))[target methodForSelector:_selector])(target, _selector, self);
+}
+- (BOOL)isPaused { return _paused; }
+- (void)setPaused:(BOOL)paused {
+    if (paused == _paused) return;
+    _paused = paused;
+    _timer.fireDate = paused ? NSDate.distantFuture : [NSDate dateWithTimeIntervalSinceNow:_period];
+}
+- (CFTimeInterval)targetTimestamp { return CACurrentMediaTime() + _period; }
+- (void)invalidate { [_timer invalidate]; _timer = nil; }
+- (void)dealloc { [_timer invalidate]; }
+@end
+
 static void set_display_link_active(MacShell *s, bool active) {
     if (!s || s->headless || !s->display_link) return;
-    if (@available(macOS 14.0, *)) {
-        CADisplayLink *dl = (CADisplayLink *)s->display_link;
-        if (active && !s->link_running) {
-            s->link_running = true;
-            dl.paused = NO;
-        } else if (!active && s->link_running) {
-            s->link_running = false;
-            dl.paused = YES;
-        }
+    id<UiDisplayLink> dl = (id<UiDisplayLink>)s->display_link;
+    if (active && !s->link_running) {
+        s->link_running = true;
+        dl.paused = NO;
+    } else if (!active && s->link_running) {
+        s->link_running = false;
+        dl.paused = YES;
     }
 }
 
@@ -2387,10 +2451,7 @@ static void notify_fullscreen_transition_failed(uint64_t handle, NSWindow *windo
     BORROW_SHELL(s, self.shellHandle);
     if (!s || !s->link_running) return;
     double target_s = 0.0;
-    if (@available(macOS 14.0, *)) {
-        CADisplayLink *dl = (CADisplayLink *)link;
-        if (dl) target_s = dl.targetTimestamp;
-    }
+    if (link) target_s = ((id<UiDisplayLink>)link).targetTimestamp;
     uint64_t now_ns = shell_now_ns(s);
     bool live_modal = tl_live_poll.active && tl_live_poll.fn && !tl_live_poll.in_callback &&
         (s->in_live_resize || tl_live_poll.in_appkit_send);
@@ -2419,11 +2480,9 @@ static void notify_fullscreen_transition_failed(uint64_t handle, NSWindow *windo
 // Leaves the singleton NSApp delegate intact for any other open or future windows.
 static void detach_appkit(MacShell *s) {
     if (s->display_link) {
-        if (@available(macOS 14.0, *)) {
-            CADisplayLink *dl = (CADisplayLink *)s->display_link;
-            dl.paused = YES;
-            [dl invalidate];
-        }
+        id<UiDisplayLink> dl = (id<UiDisplayLink>)s->display_link;
+        dl.paused = YES;
+        [dl invalidate];
     }
     pthread_mutex_lock(&s->a11y_mu);
     if (s->a11y) ui_mac_a11y_detach(s->a11y);
@@ -3029,18 +3088,21 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
 
         if (@available(macOS 14.0, *)) {
             if ([win respondsToSelector:@selector(displayLinkWithTarget:selector:)]) {
-                CADisplayLink *dl = [win displayLinkWithTarget:del selector:@selector(onDisplayLink:)];
+                id dl = [win displayLinkWithTarget:del selector:@selector(onDisplayLink:)];
                 if (dl) {
-                    dl.paused = YES;
+                    ((id<UiDisplayLink>)dl).paused = YES;
                     // 120 Hz on a ProMotion display: 80 as the floor keeps a slow frame from settling the
                     // whole window into 60, and 120 as the ceiling and the preferred rate.
                     if ([dl respondsToSelector:@selector(setPreferredFrameRateRange:)]) {
-                        dl.preferredFrameRateRange = CAFrameRateRangeMake(80.0f, 120.0f, 120.0f);
+                        [dl setPreferredFrameRateRange:CAFrameRateRangeMake(80.0f, 120.0f, 120.0f)];
                     }
                     [dl addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
                     s->display_link = dl;
                 }
             }
+        }
+        if (!s->display_link) {
+            s->display_link = [[UiTimerLink alloc] initWithWindow:win target:del selector:@selector(onDisplayLink:)];
         }
     }
     if (!start_hidden) blood_ui_set_visible(handle, 1);

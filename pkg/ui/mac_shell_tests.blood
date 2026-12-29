@@ -3543,3 +3543,59 @@ int main(void) {
         assert out.status is .Code(0)
     }
 }
+
+test "the timer display link ticks near the screen's rate, and never while paused or invalidated" {
+    if std.os.target_os() != 1u8 { return }
+    let probe: str = r##"#include "shell_mac.m"
+#include <stdio.h>
+
+@interface TickProbe : NSObject
+@property (nonatomic, assign) int ticks;
+@property (nonatomic, assign) bool late;
+@end
+
+@implementation TickProbe
+- (void)tick:(id)link {
+    self.ticks++;
+    if (((id<UiDisplayLink>)link).targetTimestamp <= CACurrentMediaTime()) self.late = true;
+}
+@end
+
+static int run_ticks(TickProbe *p, double seconds) {
+    p.ticks = 0;
+    NSDate *end = [NSDate dateWithTimeIntervalSinceNow:seconds];
+    while (end.timeIntervalSinceNow > 0.0) [NSRunLoop.mainRunLoop runMode:NSDefaultRunLoopMode beforeDate:end];
+    return p.ticks;
+}
+
+int main(void) {
+    @autoreleasepool {
+        TickProbe *p = [TickProbe new];
+        UiTimerLink *link = [[UiTimerLink alloc] initWithWindow:nil target:p selector:@selector(tick:)];
+        if (!link.paused || run_ticks(p, 0.2) != 0) return 1;
+        link.paused = NO;
+        // The slowest screens run at 24 Hz; a loaded machine may drop ticks, but never adds any.
+        int n = run_ticks(p, 1.0);
+        if (n < 10 || n > 260) return 2;
+        if (p.late) return 3;
+        link.paused = YES;
+        if (run_ticks(p, 0.2) != 0) return 4;
+        link.paused = NO;
+        if (run_ticks(p, 0.5) == 0) return 5;
+        [link invalidate];
+        if (run_ticks(p, 0.2) != 0) return 6;
+        printf("timer_link=ok ticks=%d\n", n);
+    }
+    return 0;
+}
+"##
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("ui_mac_timer_link")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        // The probe includes shell_mac.m, so it is not linked again, and Clang checks it as a header.
+        let bin = compile_mac_shell_probe(td, "timer_link", probe, ["-Wno-nullability-completeness"], [])?
+        let out = std.sys.Process.run_status(std.sys.command(bin))?
+        assert out.stdout.contains("timer_link=ok")
+        assert out.status is .Code(0)
+    }
+}
